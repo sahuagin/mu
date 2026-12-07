@@ -26,8 +26,8 @@ use serde_json::{json, Value};
 use mu_core::capability::Capability;
 use mu_core::protocol::{
     AskSessionRequest, AuthDenialCode, Request, RespondToInputRequiredRequest,
-    SessionEventsRequest, SessionJoinRequest, SessionListRequest, SessionStatsRequest,
-    JSONRPC_VERSION,
+    SessionApprovalsListRequest, SessionEventsRequest, SessionJoinRequest, SessionListRequest,
+    SessionStatsRequest, JSONRPC_VERSION,
 };
 use mu_core::transport::codes;
 
@@ -61,11 +61,16 @@ enum Addressing {
 
 /// The methods offered over NATS, with the right each needs and where it
 /// is addressed. P6a offers the read-only ones, P6b the join (spec §9), P7
-/// prompting and P8a answering approvals; anything else is refused before
-/// `ingest`.
+/// prompting, P8a answering approvals and P8c listing them; anything else is
+/// refused before `ingest`.
 const OFFERED: &[(&str, &str, Addressing)] = &[
     (
         SessionListRequest::METHOD,
+        OBSERVE_RIGHT,
+        Addressing::Daemon,
+    ),
+    (
+        SessionApprovalsListRequest::METHOD,
         OBSERVE_RIGHT,
         Addressing::Daemon,
     ),
@@ -345,6 +350,15 @@ mod tests {
         let a = admit("mu.api.v1.d1.s1.cmd", &join, D, root.public()).expect("admitted");
         assert_eq!(a.request.method, "session.join");
         assert!(matches!(a.auth, AuthState::Authenticated { .. }));
+
+        let approvals = envelope(
+            "session.approvals.list",
+            json!({ "session_id": "s1" }),
+            Some(mint(&root, OBSERVE_RIGHT)),
+        );
+        let a = admit("mu.api.v1.d1.cmd", &approvals, D, root.public()).expect("admitted");
+        assert_eq!(a.request.method, "session.approvals.list");
+        assert!(matches!(a.auth, AuthState::Authenticated { .. }));
     }
 
     /// Every capability failure still reaches ingest, as an auth state the
@@ -511,6 +525,12 @@ mod tests {
                 "session.join",
                 json!({ "session_id": "s1" }),
                 "mu.api.v1.d1.cmd",
+                codes::INVALID_REQUEST,
+            ),
+            (
+                "session.approvals.list",
+                json!({ "session_id": "s1" }),
+                "mu.api.v1.d1.s1.cmd",
                 codes::INVALID_REQUEST,
             ),
             (

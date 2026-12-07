@@ -136,8 +136,8 @@ use mu_core::protocol::{
     DaemonMcpStatusRequest, DaemonOutstandingCallsRequest, DaemonStatsRequest,
     DaemonUsageHistoryRequest, GetConfigRequest, MailboxListRequest, MailboxPostRequest,
     MailboxReadRequest, PingRequest, Request, RespondToInputRequiredRequest, Response,
-    ScheduleWakeupRequest, SessionEventsRequest, SessionJoinRequest, SessionListRequest,
-    SessionStatsRequest, SetConfigRequest, SetRouteRequest, SpawnWorkerRequest,
+    ScheduleWakeupRequest, SessionApprovalsListRequest, SessionEventsRequest, SessionJoinRequest,
+    SessionListRequest, SessionStatsRequest, SetConfigRequest, SetRouteRequest, SpawnWorkerRequest,
     StartAutonomousRequest,
 };
 use mu_core::skill::loader::LoadedSkill;
@@ -291,6 +291,7 @@ fn method_meta(method: &str) -> MethodMeta {
         // Daemon/control-plane read queries.
         m if m == PingRequest::METHOD
             || m == SessionListRequest::METHOD
+            || m == SessionApprovalsListRequest::METHOD
             || m == DaemonStatsRequest::METHOD
             || m == DaemonMcpStatusRequest::METHOD
             || m == DaemonUsageHistoryRequest::METHOD
@@ -1852,6 +1853,7 @@ mod tests {
         for m in [
             "ping",
             "session.list",
+            "session.approvals.list",
             "session.events",
             "session.stats",
             "session.join",

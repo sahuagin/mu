@@ -1,17 +1,24 @@
-//! mu-051 P1/P2: the daemon and its live sessions in the fleet registry
-//! (`specs/mu-051-client-api-over-nats.md` §6/§7).
+//! mu-051 P1/P2/P8c: the daemon, its live sessions and their open approval
+//! prompts in the fleet registry (`specs/mu-051-client-api-over-nats.md`
+//! §6/§7/§8).
 //!
-//! Two JetStream KV buckets. `mu_daemons` holds one key per live daemon,
+//! Three JetStream KV buckets. `mu_daemons` holds one key per live daemon,
 //! keyed by its daemon id. `mu_sessions` holds one key per live session,
 //! `<daemon>.<session>`, whose value is the same [`SessionInfo`] that
-//! `session.list` returns (status, model, activity, cost). A client lists the
-//! buckets to find every daemon and session without knowing a name in
-//! advance (ruling 2), and watches them to see changes. Session status is as
-//! fresh as the last heartbeat; transitions are not written as they happen.
+//! `session.list` returns (status, model, activity, cost). `mu_approvals`
+//! holds one key per open approval prompt, `<daemon>.<session>.<request_id>`,
+//! whose value is the [`ApprovalInfo`] that `session.approvals.list` returns.
+//! A client lists the buckets to find every daemon, session and prompt
+//! without knowing a name in advance (ruling 2), and watches them to see
+//! changes. Session status is as fresh as the last heartbeat; transitions
+//! are not written as they happen. Approval prompts are: a session's
+//! forwarder signals [`Sessions::approvals_changed`] when it logs a prompt
+//! raised or settled, and the task runs a heartbeat then, so a prompt's key
+//! appears and goes within one round of NATS calls.
 //!
 //! Liveness is the bucket's `max_age` = `[mesh].registry_ttl_secs`: the task
 //! rewrites its keys every third of it, so a daemon that dies without
-//! deregistering ages out, sessions and all. The bucket is created with `limit_markers`, so the
+//! deregistering ages out, sessions and prompts all. The bucket is created with `limit_markers`, so the
 //! server writes a `MaxAge` marker when a key ages out and a watcher sees it
 //! go (as a purge), instead of the key silently vanishing. A closed session's
 //! key is deleted on the next heartbeat; a clean shutdown deletes them all at
@@ -32,7 +39,7 @@ use anyhow::{anyhow, bail, Result};
 use async_nats::jetstream::{self, kv};
 use futures::StreamExt as _;
 use mu_core::config::MeshConfig;
-use mu_core::protocol::SessionInfo;
+use mu_core::protocol::{ApprovalInfo, SessionInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -41,6 +48,7 @@ use super::sessions::WeakSessions;
 
 pub const BUCKET: &str = "mu_daemons";
 pub const SESSIONS_BUCKET: &str = "mu_sessions";
+pub const APPROVALS_BUCKET: &str = "mu_approvals";
 const MIN_TTL_SECS: u64 = 6;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -262,18 +270,30 @@ impl Drop for RegistryHandle {
 /// id could carry anything, so other characters become `_` rather than
 /// dropping the session from the list.
 fn session_key(daemon_id: &str, session_id: &str) -> String {
-    let clean = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || "-/_=".contains(c) {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    format!("{}.{}", clean(daemon_id), clean(session_id))
+    format!("{}.{}", key_token(daemon_id), key_token(session_id))
+}
+
+/// A KV key for `<daemon>.<session>.<request_id>`, cleaned like
+/// [`session_key`]. Request ids carry the provider's tool-call id, whose
+/// alphabet is the provider's.
+fn approval_key(daemon_id: &str, session_id: &str, request_id: &str) -> String {
+    format!(
+        "{}.{}",
+        session_key(daemon_id, session_id),
+        key_token(request_id)
+    )
+}
+
+fn key_token(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-/_=".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// This daemon's live sessions right now, as `(key, value)`. `None` while
@@ -291,9 +311,10 @@ fn session_entries(sessions: &WeakSessions, daemon_id: &str) -> Option<Vec<(Stri
         .map(|(sid, log, parent)| {
             let (cwd, client) = log.origin();
             let mut info = derive_session_info(&sid, &log, parent, daemon_id);
-            // The log can't show an open approval prompt (it is not logged);
-            // the live registry can, and "waiting for me" is the status that
-            // matters most remotely.
+            // The live registry is the authority on an open prompt (the log
+            // has it since P8a, but a prompt is open only while the gate
+            // waits on it), and "waiting for me" is the status that matters
+            // most remotely.
             if s.open_approvals(&sid) > 0 {
                 info.status = mu_core::protocol::SessionStatusSummary::AwaitingInputRequired;
             }
@@ -313,10 +334,29 @@ fn session_entries(sessions: &WeakSessions, daemon_id: &str) -> Option<Vec<(Stri
     Some(entries)
 }
 
-/// Both buckets, opened together and validated together.
+/// This daemon's open approval prompts right now, as `(key, value)`.
+/// `None` while the daemon is shutting down.
+fn approval_entries(sessions: &WeakSessions, daemon_id: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    let s = sessions.upgrade()?;
+    let entries = s
+        .open_approval_infos(daemon_id, None)
+        .into_iter()
+        .map(|a: ApprovalInfo| {
+            let key = approval_key(&a.daemon_id, &a.session_id, &a.request_id);
+            (
+                key,
+                serde_json::to_vec(&a).expect("ApprovalInfo serializes"),
+            )
+        })
+        .collect();
+    Some(entries)
+}
+
+/// The buckets, opened together and validated together.
 struct Stores {
     daemons: kv::Store,
     sessions: kv::Store,
+    approvals: kv::Store,
 }
 
 async fn open_stores(
@@ -340,10 +380,27 @@ async fn open_stores(
         limit,
     )
     .await?;
+    let approvals = open_bucket(
+        client,
+        APPROVALS_BUCKET,
+        "mu fleet registry: one key per open approval prompt, <daemon>.<session>.<request_id> \
+         (mu-051)",
+        ttl,
+        limit,
+    )
+    .await?;
     let d = bucket_ttl(&daemons, limit).await?;
     let s = bucket_ttl(&sessions, limit).await?;
-    // The heartbeat must outrun the shorter of the two expiries.
-    Ok((Stores { daemons, sessions }, d.min(s)))
+    let a = bucket_ttl(&approvals, limit).await?;
+    // The heartbeat must outrun the shortest of the expiries.
+    Ok((
+        Stores {
+            daemons,
+            sessions,
+            approvals,
+        },
+        d.min(s).min(a),
+    ))
 }
 
 /// Spawn the registry task. Never fails and never blocks the caller.
@@ -356,6 +413,7 @@ pub(crate) fn spawn(
 ) -> RegistryHandle {
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let limit = cfg.call_timeout;
+    let approvals_changed = sessions.approvals_changed();
     let task = tokio::spawn(async move {
         let host = gethostname::gethostname().to_string_lossy().into_owned();
         let pid = std::process::id();
@@ -365,6 +423,9 @@ pub(crate) fn spawn(
         // Session keys this daemon has put, so a closed session's key can be
         // deleted and a clean shutdown can delete them all.
         let mut published: HashSet<String> = HashSet::new();
+        // The same for approval prompts: a settled prompt's key is deleted
+        // when the forwarder signals it, and the rest at exit.
+        let mut published_approvals: HashSet<String> = HashSet::new();
         // The last fault reported, so a persisting fault is logged once and
         // its clearing is logged too, instead of a line every heartbeat.
         let mut fault: Option<String> = None;
@@ -384,7 +445,8 @@ pub(crate) fn spawn(
                     if bucket != cfg.ttl {
                         tracing::warn!(
                             bucket_max_age = ?bucket, registry_ttl = ?cfg.ttl,
-                            "registry: buckets {BUCKET}/{SESSIONS_BUCKET} already exist with a \
+                            "registry: buckets {BUCKET}/{SESSIONS_BUCKET}/{APPROVALS_BUCKET} \
+                             already exist with a \
                              different max_age; it governs expiry, so the heartbeat follows it. \
                              To change it, align [mesh].registry_ttl_secs across daemons and \
                              delete the buckets"
@@ -407,8 +469,23 @@ pub(crate) fn spawn(
                 let synced = match put {
                     Err(e) => Err(e),
                     Ok(_) => {
-                        sync_sessions(&s.sessions, &sessions, &daemon_id, &mut published, limit)
-                            .await
+                        // Both go out together: an approval change should not
+                        // wait behind the sessions' round of calls.
+                        let (sessions_synced, approvals_synced) = tokio::join!(
+                            sync_keys(
+                                &s.sessions,
+                                session_entries(&sessions, &daemon_id),
+                                &mut published,
+                                limit,
+                            ),
+                            sync_keys(
+                                &s.approvals,
+                                approval_entries(&sessions, &daemon_id),
+                                &mut published_approvals,
+                                limit,
+                            ),
+                        );
+                        sessions_synced.and(approvals_synced)
                     }
                 };
                 if synced.is_err() {
@@ -438,6 +515,10 @@ pub(crate) fn spawn(
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(beat + tick) => {}
+                // A prompt raised or settled: beat now. The permit a signal
+                // leaves while a beat runs makes the next wait return at
+                // once, so a change during a sync is not missed.
+                _ = approvals_changed.notified() => {}
                 _ = &mut stop_rx => break,
             }
         }
@@ -447,7 +528,12 @@ pub(crate) fn spawn(
             let sessions_gone = futures::future::join_all(
                 published
                     .iter()
-                    .map(|key| timed(limit, "delete", s.sessions.delete(key))),
+                    .map(|key| timed(limit, "delete", s.sessions.delete(key)))
+                    .chain(
+                        published_approvals
+                            .iter()
+                            .map(|key| timed(limit, "delete", s.approvals.delete(key))),
+                    ),
             );
             let daemon_gone = timed(limit, "delete", s.daemons.delete(&daemon_id));
             let (sessions_gone, daemon_gone) = tokio::join!(sessions_gone, daemon_gone);
@@ -457,7 +543,7 @@ pub(crate) fn spawn(
                 .find_map(Result::err);
             match failed {
                 None => tracing::info!(key = %daemon_id, sessions = published.len(),
-                    "registry: deregistered"),
+                    approvals = published_approvals.len(), "registry: deregistered"),
                 Some(e) => tracing::warn!(
                     "registry: {}; the remaining keys age out at the bucket TTL instead",
                     describe(&cfg.nats_url, &e)
@@ -472,25 +558,27 @@ pub(crate) fn spawn(
     }
 }
 
-/// Put every live session's entry (refreshing its expiry) and delete the
-/// keys of sessions that have closed since the last heartbeat. The calls go
-/// out together, so a sync takes about one call's latency however many
-/// sessions there are; a slow server cannot add them up into a refresh gap
-/// longer than the TTL. Every key that was written is recorded even when
-/// another failed, so the exit path still deletes it.
-async fn sync_sessions(
+/// Put every entry (refreshing its expiry) and delete the keys this daemon
+/// put before that are no longer among them: sessions that have closed,
+/// prompts that were settled. The calls go out together, so a sync takes
+/// about one call's latency however many entries there are; a slow server
+/// cannot add them up into a refresh gap longer than the TTL. Every key that
+/// was written is recorded even when another failed, so the exit path still
+/// deletes it. `None` entries (shutting down) change nothing; the exit path
+/// deletes what was put.
+async fn sync_keys(
     store: &kv::Store,
-    sessions: &WeakSessions,
-    daemon_id: &str,
+    entries: Option<Vec<(String, Vec<u8>)>>,
     published: &mut HashSet<String>,
     limit: Duration,
 ) -> Result<(), String> {
-    let Some(entries) = session_entries(sessions, daemon_id) else {
-        return Ok(()); // shutting down; the exit path deletes what we put
+    let Some(entries) = entries else {
+        return Ok(());
     };
     let live: HashSet<String> = entries.iter().map(|(k, _)| k.clone()).collect();
     let puts = futures::future::join_all(entries.into_iter().map(|(key, value)| async move {
-        let r = timed(limit, "put session", store.put(&key, value.into())).await;
+        let what = format!("put {}", store.name);
+        let r = timed(limit, &what, store.put(&key, value.into())).await;
         (key, r)
     }))
     .await;
@@ -505,7 +593,8 @@ async fn sync_sessions(
     }
     let closed: Vec<String> = published.difference(&live).cloned().collect();
     let deletes = futures::future::join_all(closed.into_iter().map(|key| async move {
-        let r = timed(limit, "delete session", store.delete(&key)).await;
+        let what = format!("delete {}", store.name);
+        let r = timed(limit, &what, store.delete(&key)).await;
         (key, r)
     }))
     .await;
@@ -664,7 +753,7 @@ pub(crate) mod tests {
 
     /// A live session with no agent behind it: enough for the registry,
     /// which only reads the session list and each session's log.
-    fn insert_live(sessions: &Sessions, id: &str) {
+    pub(crate) fn insert_live(sessions: &Sessions, id: &str) {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         sessions.insert(
             id.to_string(),
@@ -911,6 +1000,150 @@ pub(crate) mod tests {
     fn session_key_keeps_valid_ids_and_cleans_the_rest() {
         assert_eq!(session_key("ab12", "session-3"), "ab12.session-3");
         assert_eq!(session_key("ab12", "a b.c*"), "ab12.a_b_c_");
+        assert_eq!(
+            approval_key("ab12", "session-3", "ask-toolu_01.x-7"),
+            "ab12.session-3.ask-toolu_01_x-7"
+        );
+    }
+
+    /// Log a prompt being raised and open it in the gate's registry, as the
+    /// agent loop and the forwarder do between them.
+    pub(crate) fn raise_prompt(
+        sessions: &Sessions,
+        session_id: &str,
+        request_id: &str,
+        expires_at_ms: Option<u64>,
+    ) -> u64 {
+        // The receiver is the agent loop's; none runs here.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(sessions.register_pending_approval_for_test(session_id, request_id, tx));
+        let log = sessions.event_log(session_id).expect("live session");
+        log.append(
+            mu_core::event_log::EventActor::Agent,
+            mu_core::event_log::EventPayload::InputRequired {
+                request_id: request_id.into(),
+                tool_call_id: format!("tc-{request_id}"),
+                tool_name: "bash".into(),
+                arguments: serde_json::json!({ "cmd": "ls" }),
+                summary: "bash({\"cmd\":\"ls\"})".into(),
+                expires_at_ms,
+            },
+        );
+        log.snapshot().last().expect("appended").timestamp_unix_ms
+    }
+
+    /// LIVE: a raised prompt's `mu_approvals` key appears as soon as the
+    /// forwarder signals it, not at the next heartbeat (20 s at this TTL),
+    /// and goes when it is settled; a clean exit deletes the rest.
+    #[tokio::test]
+    async fn approvals_appear_and_go_without_waiting_for_a_heartbeat() {
+        let Some((mut srv, url, _dir)) = nats_server(true) else {
+            return;
+        };
+        let client = connect_retry(&url).await;
+        let sessions = Sessions::new();
+        insert_live(&sessions, "s1");
+        let h = spawn(
+            RegistryConfig {
+                nats_url: url.clone(),
+                ttl: Duration::from_secs(60),
+                call_timeout: Duration::from_secs(5),
+            },
+            "d1".into(),
+            "v1".into(),
+            0,
+            sessions.downgrade(),
+        );
+        let js = jetstream::new(client.clone());
+        // The first heartbeat runs at once; wait for it, so what follows is
+        // carried by the signal and not by that beat.
+        let (store, session_store) = {
+            let mut tries = 0;
+            loop {
+                if let (Ok(a), Ok(s)) = (
+                    js.get_key_value(APPROVALS_BUCKET).await,
+                    js.get_key_value(SESSIONS_BUCKET).await,
+                ) {
+                    if s.get("d1.s1").await.ok().flatten().is_some() {
+                        break (a, s);
+                    }
+                }
+                tries += 1;
+                assert!(tries < 50, "registry never came up");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let within = |what: &'static str| {
+            let store = store.clone();
+            move |want: bool, key: &'static str| {
+                let store = store.clone();
+                async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    loop {
+                        let v = store.get(key).await.unwrap();
+                        if v.is_some() == want {
+                            return v;
+                        }
+                        assert!(tokio::time::Instant::now() < deadline, "{what}: {key}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        };
+
+        let raised = raise_prompt(&sessions, "s1", "req-1", Some(1_700_000_030_000));
+        sessions.approvals_changed().notify_one();
+        let v = within("prompt never reached mu_approvals")(true, "d1.s1.req-1")
+            .await
+            .unwrap();
+        let a: ApprovalInfo = serde_json::from_slice(&v).unwrap();
+        assert_eq!(a.daemon_id, "d1");
+        assert_eq!(a.session_id, "s1");
+        assert_eq!(a.request_id, "req-1");
+        assert_eq!(a.tool_call_id, "tc-req-1");
+        assert_eq!(a.tool_name, "bash");
+        assert_eq!(a.arguments, serde_json::json!({ "cmd": "ls" }));
+        assert_eq!(a.raised_at_ms, raised);
+        assert_eq!(
+            a.expires_at_ms,
+            Some(1_700_000_030_000),
+            "the gate's deadline as logged"
+        );
+        // The same beat rewrote the session's status.
+        let info: SessionInfo =
+            serde_json::from_slice(&session_store.get("d1.s1").await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            info.status,
+            mu_core::protocol::SessionStatusSummary::AwaitingInputRequired
+        );
+
+        // Settled: the gate drops it, the forwarder logs it and signals.
+        assert!(sessions.take_pending_approval("s1", "req-1").is_some());
+        sessions.event_log("s1").unwrap().append(
+            mu_core::event_log::EventActor::System,
+            mu_core::event_log::EventPayload::InputResolved {
+                request_id: "req-1".into(),
+                decision: mu_core::protocol::ApprovalDecision::Approve,
+                by: mu_core::protocol::ApprovalResolvedBy::Client,
+            },
+        );
+        sessions.approvals_changed().notify_one();
+        within("settled prompt's key never deleted")(false, "d1.s1.req-1").await;
+
+        // Open at exit: the clean shutdown deletes it with the rest.
+        raise_prompt(&sessions, "s1", "req-2", None);
+        sessions.approvals_changed().notify_one();
+        let v = within("second prompt never reached mu_approvals")(true, "d1.s1.req-2")
+            .await
+            .unwrap();
+        let a: ApprovalInfo = serde_json::from_slice(&v).unwrap();
+        assert_eq!(a.expires_at_ms, None, "a waiting prompt has no deadline");
+        h.shutdown().await;
+        assert!(
+            store.get("d1.s1.req-2").await.unwrap().is_none(),
+            "clean exit deletes open prompts"
+        );
+        let _ = srv.kill();
     }
 
     /// LIVE: a live session appears under `<daemon>.<session>` with its

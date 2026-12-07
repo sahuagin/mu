@@ -61,11 +61,17 @@ const _: () = assert!(MODEL_DECIDES_IDENTICAL_ERROR_LIMIT < TOOL_HISTORY_WINDOW)
 /// readability + uniqueness even across sessions.
 static ASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// mu-051 P8b: resolves when an unanswered prompt is to be denied: after
-/// `secs`, or never (`None`, an interactive session that waits).
-async fn deny_timer(secs: Option<u64>) {
-    match secs {
-        Some(secs) => tokio::time::sleep(std::time::Duration::from_secs(secs)).await,
+/// mu-051 P8b: resolves when an unanswered prompt is to be denied: at
+/// `deadline`, or never (`None`, an interactive session that waits). A
+/// deadline rather than a duration (P8c), so time spent sending the prompt
+/// and the attention event counts against it and the `expires_at_ms` a
+/// client is shown is the deadline this waits for. It is polled only once
+/// those sends complete: if the event channel stalls past the deadline, the
+/// deny fires when the sends finish, and an answer that arrived meanwhile
+/// races it.
+async fn deny_timer(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }
@@ -665,6 +671,19 @@ pub(crate) async fn handle_execute_tools(
                         call.name,
                         serde_json::to_string(&call.arguments).unwrap_or_else(|_| "?".into())
                     );
+                    let deny_after_secs = match approval {
+                        ApprovalPolicy::Interactive { deny_after_secs } => deny_after_secs,
+                        ApprovalPolicy::Bounded { secs } => Some(secs),
+                        // Refused above, before any prompt.
+                        ApprovalPolicy::Refuse => Some(0),
+                    };
+                    // mu-051 P8c: one deadline, fixed now, for the timer and
+                    // for what clients are told.
+                    let deny_at = deny_after_secs.map(|secs| {
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(secs)
+                    });
+                    let expires_at_ms = deny_after_secs
+                        .map(|secs| now_unix_ms().saturating_add(secs.saturating_mul(1000)));
                     let _ = events
                         .send(AgentEvent::InputRequired {
                             request_id: request_id.clone(),
@@ -672,32 +691,27 @@ pub(crate) async fn handle_execute_tools(
                             tool_name: call.name.clone(),
                             arguments: call.arguments.clone().into(),
                             summary: summary.clone(),
+                            expires_at_ms,
                         })
                         .await;
                     // mu-051 P8b: an interactive session tells the operator
                     // it is waiting on them rather than timing them out.
-                    let deny_after_secs = match approval {
-                        ApprovalPolicy::Interactive { deny_after_secs } => {
-                            let _ = events
-                                .send(AgentEvent::Attention {
-                                    reason: AttentionReason::Approval,
-                                    summary: format!("approval needed: {summary}"),
-                                    request_id: Some(request_id.clone()),
-                                })
-                                .await;
-                            deny_after_secs
-                        }
-                        ApprovalPolicy::Bounded { secs } => Some(secs),
-                        // Refused above, before any prompt.
-                        ApprovalPolicy::Refuse => Some(0),
-                    };
+                    if matches!(approval, ApprovalPolicy::Interactive { .. }) {
+                        let _ = events
+                            .send(AgentEvent::Attention {
+                                reason: AttentionReason::Approval,
+                                summary: format!("approval needed: {summary}"),
+                                request_id: Some(request_id.clone()),
+                            })
+                            .await;
+                    }
                     let (decision, by) = tokio::select! {
                         d = decision_rx => match d {
                             Ok(decision) => (decision, ApprovalResolvedBy::Client),
                             // The pending entry went away unanswered.
                             Err(_) => (ApprovalDecision::Deny, ApprovalResolvedBy::Closed),
                         },
-                        _ = deny_timer(deny_after_secs) => {
+                        _ = deny_timer(deny_at) => {
                             // No approver responded in time — fail closed.
                             // Drop the pending entry so a late responder
                             // can't fire a stale oneshot.

@@ -19,9 +19,9 @@ use mu_core::protocol::{
     DaemonStatsRequest, DaemonUsageHistoryRequest, DelegateSessionRequest, GetConfigRequest,
     MailboxConsumeRequest, MailboxListRequest, MailboxPostRequest, MailboxReadRequest,
     PeerHelloRequest, PingRequest, Request, RespondToInputRequiredRequest, Response,
-    ResumeSessionRequest, ScheduleWakeupRequest, SessionEventsRequest, SessionJoinRequest,
-    SessionListRequest, SessionStatsRequest, SetConfigRequest, SetRouteRequest, SpawnWorkerRequest,
-    StartAutonomousRequest, JSONRPC_VERSION,
+    ResumeSessionRequest, ScheduleWakeupRequest, SessionApprovalsListRequest, SessionEventsRequest,
+    SessionJoinRequest, SessionListRequest, SessionStatsRequest, SetConfigRequest, SetRouteRequest,
+    SpawnWorkerRequest, StartAutonomousRequest, JSONRPC_VERSION,
 };
 use mu_core::skill::loader::LoadedSkill;
 use mu_core::transport::{codes, err_response, ok_response, NotificationWriter};
@@ -237,6 +237,9 @@ pub(crate) async fn dispatch_inner(
         SessionListRequest::METHOD => handle_session_list(request, discovery).await,
         SessionEventsRequest::METHOD => handle_session_events(request, sessions),
         SessionJoinRequest::METHOD => handle_session_join(request, sessions, &daemon_info),
+        SessionApprovalsListRequest::METHOD => {
+            handle_session_approvals_list(request, sessions, &daemon_info)
+        }
         DaemonStatsRequest::METHOD => handle_daemon_stats(request, sessions, daemon_info),
         DaemonMcpStatusRequest::METHOD => handle_daemon_mcp_status(request, daemon_info),
         DaemonUsageHistoryRequest::METHOD => handle_daemon_usage_history(request, sessions),

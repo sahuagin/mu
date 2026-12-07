@@ -283,7 +283,30 @@ stdio notification: a stdio client already has the `input_required`. mu-solo and
 mu-tui declare `interactive` (mu-solo on resume too), `mu ask` declares `none`.
 Delegated workers and `mu resume` declare nothing yet, so their prompts keep the
 bounded deny; workers declaring `none` is left for when `session.delegate` takes the
-param. Still to come: `mu_approvals` and `session.approvals.list` (P8c).
+param.
+
+Built (P8c, 2026-12-07): each open prompt is a `mu_approvals` key,
+`<daemon>.<session>.<request_id>` (characters a KV key cannot carry become `_`),
+whose value is `{daemon_id, session_id, request_id, tool_call_id, tool_name,
+summary, arguments, raised_at_ms, expires_at_ms?}`. A prompt is open while the
+dispatch gate waits on it; the rest comes off its `input_required` line, which now
+carries `expires_at_ms` when the prompt has a bound. The gate fixes that deadline
+once, as it raises the prompt, and its deny timer waits for that same deadline, so
+time spent delivering the prompt counts against the bound and the deadline a client
+is shown is the one the timer waits for (no bound, no `expires_at_ms`). The timer is
+polled once the prompt is delivered, so if the session's event channel stalls past
+the deadline the deny fires late, and an answer that arrived during the stall races
+it. The registry task writes
+the bucket with `mu_sessions`, and unlike session status it does not wait for the
+heartbeat: the forwarder signals the task when it logs `input_required` or
+`input_resolved`, and the task beats then, so a key appears and goes within one
+round of NATS calls. The heartbeat refreshes the keys, so a crashed daemon's
+prompts age out with its sessions; a clean exit deletes them. `session.approvals.list`
+is daemon-scoped (offered over NATS with `observe`, on `mu.api.v1.<d>.cmd`) and
+returns the same entries, oldest first; `session_id` narrows it to one session,
+and a session the daemon does not know is an error rather than an empty list.
+`RegistryReader` and `mu live-sessions` do not read `mu_approvals` yet; the
+status view (P9) is the first reader that needs it.
 
 ## 9. Watching and catching up (R3, R4, R5)
 
@@ -491,7 +514,7 @@ before it is checked at the desk with the `nats` CLI or `mu live-sessions`.
 | P5 | Command envelope: `v`, `capability`, `id` on the stdio framing; all in-tree clients updated (§5) | one envelope serves both adapters | `just ci` + each client's smoke | the envelope forces per-client special cases |
 | P6 | Commands in: a NATS request/reply adapter over `ingest`, read-only methods first (`session.list`, `session.events`, `stats`), and the join registration that returns the newest page (§6, §9). Split: P6a the adapter, speaking the §5 envelope with the §11 capability checked per command (built; stdio keeps its framing until P5); P6b the join registration, `session.join` (built, §9) | a non-spawning client reaches `ingest` with journaling intact | `nats req` from a second machine | `ingest` assumes a connection lifetime it shouldn't |
 | P7 | Prompting over NATS: `ask_session` (+ interjection) on the adapter | a remote prompt is a real turn | `nats req` a prompt, watch P4 events | interjection semantics differ per adapter (found: they cannot; an ask that lands mid-turn is folded in by the agent loop, after the adapter, so every adapter gets the same interjection) |
-| P8 | Approvals as state: persisted prompt, `mu_approvals`, the declared `approver`, `wait` default for interactive, configurable bound otherwise, `input_resolved`, attention event (§8, §10). Built in three: P8a the prompt and `input_resolved` in the log, answering over NATS; P8b the declared approver, `wait`, the bound from config, the attention event; P8c `mu_approvals` and `session.approvals.list` | approvals can outlive the 180 s oneshot | raise one, answer via `nats req` from another box | the oneshot is load-bearing elsewhere |
+| P8 | Approvals as state: persisted prompt, `mu_approvals`, the declared `approver`, `wait` default for interactive, configurable bound otherwise, `input_resolved`, attention event (§8, §10). Built in three: P8a the prompt and `input_resolved` in the log, answering over NATS; P8b the declared approver, `wait`, the bound from config, the attention event; P8c `mu_approvals` and `session.approvals.list` (all three built) | approvals can outlive the 180 s oneshot | raise one, answer via `nats req` from another box | the oneshot is load-bearing elsewhere |
 | P9 | IRC client v0: status view from P2 | the IRC client's shape on `mu-irc-core` | the phone shows sessions | — |
 | P10 | IRC: a query buffer per session rendering P4 events | rendering rules (§13) | watch a turn on the phone | — |
 | P11 | IRC: prompt + approve from the buffer | the loop closes | answer an approval from the phone | — |

@@ -587,6 +587,47 @@ pub struct SessionJoinResponse {
     pub last_event_id: Option<u64>,
 }
 
+/// One open approval prompt (spec mu-051 §8): the value under a
+/// `mu_approvals` key, `<daemon>.<session>.<request_id>`, and an element of
+/// `session.approvals.list`. Answer it with `session.respond_to_input_required`
+/// naming `session_id` and `request_id`. It stops being open when the
+/// session logs `input_resolved` for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalInfo {
+    pub daemon_id: String,
+    pub session_id: String,
+    pub request_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub arguments: serde_json::Value,
+    /// When the prompt was raised: its `input_required` line's timestamp.
+    pub raised_at_ms: u64,
+    /// When the session denies it as a timeout if nobody answers. Absent
+    /// when it waits however long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+/// List the open approval prompts on this daemon (spec mu-051 §8), for a
+/// client that does not read the `mu_approvals` bucket. Daemon-scoped;
+/// `session_id` narrows it to one session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionApprovalsListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl SessionApprovalsListRequest {
+    pub const METHOD: &'static str = "session.approvals.list";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionApprovalsListResponse {
+    /// Oldest first.
+    pub approvals: Vec<ApprovalInfo>,
+}
+
 // ===== mu-035: session.cancel_outstanding =====
 
 /// Cancel the **outstanding provider call** for a session without

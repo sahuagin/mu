@@ -203,6 +203,12 @@ pub enum EventPayload {
         tool_name: String,
         arguments: Value,
         summary: String,
+        /// mu-051 P8c: when the gate denies the prompt as a timeout unless
+        /// it is answered first, Unix ms; the gate's own deadline, not
+        /// derived from this line's timestamp. Absent when it waits however
+        /// long, and on lines written before P8c.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
     },
     /// mu-051 P8a: the prompt `request_id` is settled. `by` says what
     /// settled it; `decision` is what the dispatch gate acted on.
@@ -1407,6 +1413,33 @@ impl SessionEventLog {
             );
             self.append(actor, payload)
         }
+    }
+
+    /// mu-051 P8c: the `input_required` lines that raised `request_ids`,
+    /// newest first. Scans back from the end and stops once every id is
+    /// found, so the cost is the distance to the oldest open prompt, not
+    /// the length of the log. An id with no line is left out.
+    pub fn input_required_lines(&self, request_ids: &[String]) -> Vec<SessionEvent> {
+        if request_ids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(events) = self.events.lock() else {
+            return Vec::new();
+        };
+        let mut wanted: std::collections::HashSet<&str> =
+            request_ids.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for ev in events.iter().rev() {
+            if let EventPayload::InputRequired { request_id, .. } = &ev.payload {
+                if wanted.remove(request_id.as_str()) {
+                    out.push(ev.clone());
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Snapshot the log. Clones the inner vec — safe to read without
@@ -4338,5 +4371,66 @@ mod tests {
         let id = log.append(EventActor::User, sample_command_received());
         assert_eq!(id, 1);
         assert_eq!(log.len(), 1);
+    }
+
+    /// mu-051 P8c: the raising lines of the asked-for prompts, newest
+    /// first; other prompts and unknown ids are left out, and an old line
+    /// is still found past newer ones.
+    #[test]
+    fn input_required_lines_finds_the_asked_for_prompts() {
+        let log = SessionEventLog::new("s");
+        let raise = |rid: &str, expires_at_ms: Option<u64>| {
+            log.append(
+                EventActor::Agent,
+                EventPayload::InputRequired {
+                    request_id: rid.into(),
+                    tool_call_id: format!("tc-{rid}"),
+                    tool_name: "bash".into(),
+                    arguments: serde_json::json!({ "cmd": rid }),
+                    summary: format!("bash({rid})"),
+                    expires_at_ms,
+                },
+            )
+        };
+        let first = raise("a", Some(30_000));
+        for i in 0..5 {
+            log.append(
+                EventActor::User,
+                EventPayload::UserMessage {
+                    content: format!("m{i}"),
+                },
+            );
+        }
+        raise("b", None);
+        let third = raise("c", None);
+        let got = log.input_required_lines(&["a".into(), "c".into(), "zz".into()]);
+        let ids: Vec<u64> = got.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![third, first]);
+        match &got[1].payload {
+            EventPayload::InputRequired { expires_at_ms, .. } => {
+                assert_eq!(*expires_at_ms, Some(30_000))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(log.input_required_lines(&[]).is_empty());
+    }
+
+    /// mu-051 P8c: a line written before P8c has no bound and still parses.
+    #[test]
+    fn input_required_without_a_bound_parses() {
+        let line = r#"{"kind":"input_required","request_id":"r","tool_call_id":"t","tool_name":"bash","arguments":{},"summary":"s"}"#;
+        let p: EventPayload = serde_json::from_str(line).expect("parses");
+        assert!(matches!(
+            p,
+            EventPayload::InputRequired {
+                expires_at_ms: None,
+                ..
+            }
+        ));
+        let back = serde_json::to_string(&p).unwrap();
+        assert!(
+            !back.contains("expires_at_ms"),
+            "absent stays absent: {back}"
+        );
     }
 }

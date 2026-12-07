@@ -208,6 +208,8 @@ pub fn translate_event(session_id: &str, event: AgentEvent) -> Option<(&'static 
             tool_name,
             arguments,
             summary,
+            // On the log line (`evt.input_required`), not the notification.
+            expires_at_ms: _,
         } => to_pair(
             InputRequiredEvent::METHOD,
             InputRequiredEvent {
@@ -405,6 +407,12 @@ fn update_autonomy_active(event: &AgentEvent, active: &Arc<AtomicBool>) {
 pub struct ForwarderLiveState {
     pub provider_status: Arc<Mutex<ProviderStatusTracker>>,
     pub autonomy_active: Arc<AtomicBool>,
+    /// mu-051 P8c: signalled after an approval prompt's raise or
+    /// settlement is logged ([`Sessions::approvals_changed`]), so the
+    /// fleet registry's `mu_approvals` follows it at once.
+    ///
+    /// [`Sessions::approvals_changed`]: super::Sessions::approvals_changed
+    pub approvals_changed: Arc<tokio::sync::Notify>,
 }
 
 /// IO loop: read events from `events_rx`, append durable events to
@@ -468,7 +476,18 @@ pub async fn forward_events(
                     *model = m;
                 }
             }
+            let approval_line = matches!(
+                payload,
+                EventPayload::InputRequired { .. } | EventPayload::InputResolved { .. }
+            );
             event_log.append(actor, payload);
+            // mu-051 P8c: after the append, so the registry reads the line.
+            // The gate has already changed its pending set by now: it
+            // registers a prompt before raising it and drops it before
+            // settling it.
+            if approval_line {
+                live_state.approvals_changed.notify_one();
+            }
             // mu-049: a switch the loop made on its own (a usage-cap
             // fallback) re-records the resolved config for the model now in
             // force, as `set_route` does for an operator switch — so
@@ -1082,6 +1101,7 @@ pub(crate) fn to_log_event(event: &AgentEvent) -> Option<(EventActor, EventPaylo
             tool_name,
             arguments,
             summary,
+            expires_at_ms,
         } => Some((
             EventActor::Agent,
             EventPayload::InputRequired {
@@ -1090,6 +1110,7 @@ pub(crate) fn to_log_event(event: &AgentEvent) -> Option<(EventActor, EventPaylo
                 tool_name: tool_name.clone(),
                 arguments: arguments.clone(),
                 summary: summary.clone(),
+                expires_at_ms: *expires_at_ms,
             },
         )),
         AgentEvent::InputResolved {
@@ -1194,6 +1215,70 @@ pub(crate) fn to_log_event(event: &AgentEvent) -> Option<(EventActor, EventPaylo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// mu-051 P8c: the forwarder signals the registry after it logs a
+    /// prompt raised or settled, and for nothing else.
+    #[tokio::test]
+    async fn approval_lines_signal_the_registry() {
+        let (tx, rx) = mpsc::channel(8);
+        let log = Arc::new(SessionEventLog::new("s".to_string()));
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(forward_events(
+            "s".into(),
+            rx,
+            NotificationWriter::sink(),
+            log.clone(),
+            ForwarderLiveState {
+                provider_status: Arc::new(Mutex::new(ProviderStatusTracker::new())),
+                autonomy_active: Arc::new(AtomicBool::new(false)),
+                approvals_changed: signal.clone(),
+            },
+            "d".into(),
+            None,
+        ));
+        let signalled = |signal: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(std::time::Duration::from_millis(200), signal.notified())
+                .await
+                .is_ok()
+        };
+
+        tx.send(AgentEvent::AssistantTextFinalized { text: "hi".into() })
+            .await
+            .unwrap();
+        assert!(
+            !signalled(signal.clone()).await,
+            "an ordinary line is quiet"
+        );
+
+        tx.send(AgentEvent::InputRequired {
+            request_id: "r".into(),
+            tool_call_id: "t".into(),
+            tool_name: "bash".into(),
+            arguments: json!({}),
+            summary: "bash({})".into(),
+            expires_at_ms: None,
+        })
+        .await
+        .unwrap();
+        assert!(signalled(signal.clone()).await, "raised");
+        assert!(
+            log.snapshot()
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::InputRequired { .. })),
+            "the line is written before the signal"
+        );
+
+        tx.send(AgentEvent::InputResolved {
+            request_id: "r".into(),
+            decision: mu_core::protocol::ApprovalDecision::Deny,
+            by: mu_core::protocol::ApprovalResolvedBy::Timeout,
+        })
+        .await
+        .unwrap();
+        assert!(signalled(signal.clone()).await, "settled");
+        drop(tx);
+        task.await.unwrap();
+    }
 
     /// mu-049: a switch the loop makes on its own carries the new route's
     /// limits onto the durable record and re-records the resolved config,
@@ -1574,6 +1659,7 @@ mod tests {
             tool_name: "edit".into(),
             arguments: json!({ "path": "a" }),
             summary: "...".into(),
+            expires_at_ms: Some(30_000),
         };
         match to_log_event(&raised) {
             Some((
@@ -1582,12 +1668,14 @@ mod tests {
                     request_id,
                     tool_name,
                     arguments,
+                    expires_at_ms,
                     ..
                 },
             )) => {
                 assert_eq!(request_id, "req-x");
                 assert_eq!(tool_name, "edit");
                 assert_eq!(arguments, json!({ "path": "a" }));
+                assert_eq!(expires_at_ms, Some(30_000), "the deadline is on the line");
             }
             other => panic!("expected an input_required row, got {other:?}"),
         }

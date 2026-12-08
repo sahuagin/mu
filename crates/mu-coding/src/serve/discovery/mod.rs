@@ -366,6 +366,7 @@ mod tests {
                 tool_name: "bash".into(),
                 arguments: serde_json::json!({}),
                 summary: "bash({})".into(),
+                expires_at_ms: None,
             },
         );
         assert_eq!(

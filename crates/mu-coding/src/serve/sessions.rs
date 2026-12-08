@@ -161,6 +161,10 @@ pub struct Sessions {
     /// bulk-rehydrating every log at startup (mu-lazy-session-rehydration-bh4f).
     /// `None` when persistence is off (tests / ephemeral) → no disk fallback.
     events_dir: Option<PathBuf>,
+    /// mu-051 P8c: signalled when a session raises or settles an approval
+    /// prompt, so the fleet registry rewrites `mu_approvals` at once
+    /// instead of at its next heartbeat. Shared by every clone.
+    approvals_changed: Arc<tokio::sync::Notify>,
 }
 
 /// A non-owning handle to the session registry (mu-qc08).
@@ -182,6 +186,9 @@ pub struct WeakSessions {
     rehydrated: Weak<Mutex<HashMap<String, RehydratedSession>>>,
     draining: Weak<Mutex<HashMap<String, Vec<&'static str>>>>,
     events_dir: Option<PathBuf>,
+    /// Strong: a `Notify` holds no sessions, so it cannot keep the
+    /// registry alive.
+    approvals_changed: Arc<tokio::sync::Notify>,
 }
 
 impl WeakSessions {
@@ -195,7 +202,13 @@ impl WeakSessions {
             rehydrated: self.rehydrated.upgrade()?,
             draining: self.draining.upgrade()?,
             events_dir: self.events_dir.clone(),
+            approvals_changed: self.approvals_changed.clone(),
         })
+    }
+
+    /// See [`Sessions::approvals_changed`].
+    pub fn approvals_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.approvals_changed.clone()
     }
 }
 
@@ -266,6 +279,7 @@ impl Sessions {
             rehydrated: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
             events_dir,
+            approvals_changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -279,7 +293,15 @@ impl Sessions {
             rehydrated: Arc::downgrade(&self.rehydrated),
             draining: Arc::downgrade(&self.draining),
             events_dir: self.events_dir.clone(),
+            approvals_changed: self.approvals_changed.clone(),
         }
+    }
+
+    /// mu-051 P8c: the signal a session's forwarder gives when it logs an
+    /// approval prompt being raised or settled; the fleet registry waits
+    /// on it. See [`Self::open_approval_infos`].
+    pub fn approvals_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.approvals_changed.clone()
     }
 
     /// Generate a unique session id. Counter-based; no UUID dep.
@@ -666,6 +688,75 @@ impl Sessions {
                     .len()
             })
             .unwrap_or(0)
+    }
+
+    /// mu-051 P8c (spec §8): the approval prompts open on this daemon right
+    /// now, oldest first, or only `only`'s. Open means the dispatch gate is
+    /// still waiting on it (the live registry); the details come off the
+    /// prompt's `input_required` log line. A prompt the gate has registered
+    /// but whose line the forwarder has not yet written is left out: it
+    /// appears once the line is written, which signals
+    /// [`Self::approvals_changed`]. Rehydrated sessions have no gate and
+    /// are never listed.
+    pub fn open_approval_infos(
+        &self,
+        daemon_id: &str,
+        only: Option<&str>,
+    ) -> Vec<mu_core::protocol::ApprovalInfo> {
+        // Collect under the registry lock, read the logs after it: a log
+        // scan is never done while holding the session map.
+        let open: Vec<(String, Vec<String>, Arc<SessionEventLog>)> = {
+            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(sid, _)| only.is_none_or(|o| o == sid.as_str()))
+                .filter_map(|(sid, state)| {
+                    let ids: Vec<String> = state
+                        .pending_approvals
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keys()
+                        .cloned()
+                        .collect();
+                    (!ids.is_empty()).then(|| (sid.clone(), ids, state.event_log.clone()))
+                })
+                .collect()
+        };
+        let mut out: Vec<mu_core::protocol::ApprovalInfo> = open
+            .into_iter()
+            .flat_map(|(sid, ids, log)| {
+                log.input_required_lines(&ids)
+                    .into_iter()
+                    .filter_map(move |ev| match ev.payload {
+                        mu_core::event_log::EventPayload::InputRequired {
+                            request_id,
+                            tool_call_id,
+                            tool_name,
+                            arguments,
+                            summary,
+                            expires_at_ms,
+                        } => Some(mu_core::protocol::ApprovalInfo {
+                            daemon_id: daemon_id.to_string(),
+                            session_id: sid.clone(),
+                            request_id,
+                            tool_call_id,
+                            tool_name,
+                            summary,
+                            arguments,
+                            raised_at_ms: ev.timestamp_unix_ms,
+                            expires_at_ms,
+                        }),
+                        _ => None,
+                    })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (a.raised_at_ms, &a.session_id, &a.request_id).cmp(&(
+                b.raised_at_ms,
+                &b.session_id,
+                &b.request_id,
+            ))
+        });
+        out
     }
 
     /// Test hook: open an approval prompt the way the agent loop's dispatch

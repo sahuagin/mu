@@ -4416,6 +4416,13 @@ async fn ask_permission_times_out_and_denies_when_no_approver() {
         approvals.clone(),
         cap,
     );
+    let wall_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let sent_ms = wall_ms();
     loop_
         .send(AgentInput::UserMessage(
             user_msg("please use gated"),
@@ -4434,7 +4441,17 @@ async fn ask_permission_times_out_and_denies_when_no_approver() {
     let mut got_done = false;
     while let Some(ev) = events_rx.recv().await {
         match ev {
-            AgentEvent::InputRequired { .. } => input_required_seen = true,
+            AgentEvent::InputRequired { expires_at_ms, .. } => {
+                input_required_seen = true;
+                // mu-051 P8c: the prompt says when it will be denied: the
+                // bound from the moment the gate raised it.
+                let bound = crate::agent::loop_::DEFAULT_APPROVAL_TIMEOUT_SECS * 1000;
+                let at = expires_at_ms.expect("a bounded prompt has a deadline");
+                assert!(
+                    (sent_ms + bound..=wall_ms() + bound).contains(&at),
+                    "deadline {at} not the bound from the raise"
+                );
+            }
             AgentEvent::InputResolved { decision, by, .. } => resolved = Some((decision, by)),
             AgentEvent::ToolCallCompleted {
                 is_error, content, ..
@@ -4552,8 +4569,13 @@ async fn an_interactive_prompt_waits_and_asks_for_attention() {
     while let Some(ev) = events_rx.recv().await {
         match ev {
             AgentEvent::InputRequired {
-                request_id: rid, ..
-            } => request_id = Some(rid),
+                request_id: rid,
+                expires_at_ms,
+                ..
+            } => {
+                assert_eq!(expires_at_ms, None, "a waiting prompt has no deadline");
+                request_id = Some(rid);
+            }
             AgentEvent::Attention {
                 reason,
                 summary,
@@ -4617,6 +4639,9 @@ async fn an_interactive_deny_after_denies_as_a_timeout() {
     let mut refusal = String::new();
     while let Some(ev) = events_rx.recv().await {
         match ev {
+            AgentEvent::InputRequired { expires_at_ms, .. } => {
+                assert!(expires_at_ms.is_some(), "a bounded prompt has a deadline")
+            }
             AgentEvent::Attention { .. } => attention = true,
             AgentEvent::InputResolved { decision, by, .. } => resolved = Some((decision, by)),
             AgentEvent::ToolCallCompleted { content, .. } => refusal = content,

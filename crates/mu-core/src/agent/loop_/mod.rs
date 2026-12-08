@@ -485,6 +485,10 @@ pub enum AgentEvent {
         tool_name: String,
         arguments: serde_json::Value,
         summary: String,
+        /// mu-051 P8c: when the gate denies the prompt as a timeout, Unix
+        /// ms: the same deadline its timer waits for, fixed once when the
+        /// prompt is raised. None when it waits for an answer however long.
+        expires_at_ms: Option<u64>,
     },
     /// mu-051 P8a: the `InputRequired` prompt `request_id` is settled:
     /// answered, timed out, or ended by a cancel, another input, or the

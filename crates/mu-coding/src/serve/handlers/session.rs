@@ -24,10 +24,11 @@ use mu_core::protocol::{
     CreateSessionResponse, DelegateSessionRequest, DelegateSessionResponse, GetConfigRequest,
     GetConfigResponse, PingResponse, ProviderSelector, Request, RespondToInputRequiredRequest,
     RespondToInputRequiredResponse, Response, ScheduleWakeupRequest, ScheduleWakeupResponse,
-    SessionEventsRequest, SessionEventsResponse, SessionJoinRequest, SessionJoinResponse,
-    SessionListRequest, SessionListResponse, SessionStatsRequest, SessionStatsResponse,
-    SetConfigRequest, SetConfigResponse, SetRouteRequest, SetRouteResponse, SpawnWorkerRequest,
-    SpawnWorkerResponse, StartAutonomousRequest, StartAutonomousResponse,
+    SessionApprovalsListRequest, SessionApprovalsListResponse, SessionEventsRequest,
+    SessionEventsResponse, SessionJoinRequest, SessionJoinResponse, SessionListRequest,
+    SessionListResponse, SessionStatsRequest, SessionStatsResponse, SetConfigRequest,
+    SetConfigResponse, SetRouteRequest, SetRouteResponse, SpawnWorkerRequest, SpawnWorkerResponse,
+    StartAutonomousRequest, StartAutonomousResponse,
 };
 use mu_core::transport::{codes, err_response, ok_response, NotificationWriter};
 
@@ -1691,6 +1692,7 @@ fn build_and_register_session(req: BuildSessionRequest<'_>) -> Result<String, Bu
         ForwarderLiveState {
             provider_status: provider_status.clone(),
             autonomy_active: autonomy_active.clone(),
+            approvals_changed: sessions.approvals_changed(),
         },
         daemon_info.daemon_id().to_string(),
         Some(status_tx),
@@ -2450,6 +2452,38 @@ fn session_events_page(
         prev_event_id,
         end_of_log,
     })
+}
+
+/// `session.approvals.list` (spec mu-051 §8): the open approval prompts on
+/// this daemon, or one session's, for a client that does not read the
+/// `mu_approvals` bucket. The same list the registry writes there. A
+/// `session_id` the daemon has never heard of is an error, so a mistyped
+/// id is not read as "nothing waiting"; a closed session lists nothing.
+pub fn handle_session_approvals_list(
+    request: Request<Value>,
+    sessions: Sessions,
+    daemon_info: &DaemonInfo,
+) -> Response<Value> {
+    let params: SessionApprovalsListRequest = ok_or_respond!(
+        serde_json::from_value(request.params.clone()),
+        request.id,
+        codes::INVALID_PARAMS,
+        "session.approvals.list: invalid params"
+    );
+    if let Some(sid) = params.session_id.as_deref() {
+        if sessions.event_log(sid).is_none() {
+            return err_response(
+                request.id,
+                codes::INVALID_PARAMS,
+                format!("session not found: {sid}"),
+            );
+        }
+    }
+    let resp = SessionApprovalsListResponse {
+        approvals: sessions
+            .open_approval_infos(daemon_info.daemon_id(), params.session_id.as_deref()),
+    };
+    ok_response(request.id, to_value_or_null(resp))
 }
 
 /// `session.join` (spec mu-051 §9): the newest page plus the session's
@@ -4713,6 +4747,61 @@ lease = "card1"
             .iter()
             .map(|e| e["id"].as_u64().expect("event id"))
             .collect()
+    }
+
+    fn approvals_list(sessions: &Sessions, di: &DaemonInfo, params: Value) -> Value {
+        let req = Request {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id: json!(1),
+            method: SessionApprovalsListRequest::METHOD.into(),
+            params,
+        };
+        serde_json::to_value(handle_session_approvals_list(req, sessions.clone(), di))
+            .expect("serialize response")
+    }
+
+    /// mu-051 P8c: session.approvals.list returns the prompts the gate is
+    /// waiting on, oldest first, with when each is denied; not a settled
+    /// one, not one whose line is not written yet; narrowed to one session
+    /// on request, and an unknown session is an error.
+    #[tokio::test]
+    async fn session_approvals_list_returns_the_open_prompts() {
+        use crate::serve::registry::tests::{insert_live, raise_prompt};
+        let sessions = Sessions::new();
+        let di = DaemonInfo::new("test");
+        insert_live(&sessions, "s-a");
+        insert_live(&sessions, "s-b");
+        let first = raise_prompt(&sessions, "s-a", "req-1", Some(1_700_000_030_000));
+        // Settled: logged and dropped by the gate.
+        raise_prompt(&sessions, "s-b", "req-done", None);
+        assert!(sessions.take_pending_approval("s-b", "req-done").is_some());
+        // Raised later and waits. (Equal timestamps order by session id.)
+        raise_prompt(&sessions, "s-b", "req-2", None);
+        // Registered by the gate, line not yet written.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(sessions.register_pending_approval_for_test("s-a", "req-unlogged", tx));
+
+        let v = approvals_list(&sessions, &di, json!({}));
+        let list = v["result"]["approvals"].as_array().expect("approvals");
+        let ids: Vec<&str> = list
+            .iter()
+            .map(|a| a["request_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["req-1", "req-2"]);
+        assert_eq!(list[0]["session_id"], "s-a");
+        assert_eq!(list[0]["daemon_id"], di.daemon_id());
+        assert_eq!(list[0]["tool_name"], "bash");
+        assert_eq!(list[0]["raised_at_ms"], first);
+        assert_eq!(list[0]["expires_at_ms"], 1_700_000_030_000_u64);
+        assert!(list[1].get("expires_at_ms").is_none(), "waits: no deadline");
+
+        let v = approvals_list(&sessions, &di, json!({ "session_id": "s-b" }));
+        let list = v["result"]["approvals"].as_array().expect("approvals");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["request_id"], "req-2");
+
+        let v = approvals_list(&sessions, &di, json!({ "session_id": "nope" }));
+        assert_eq!(v["error"]["code"], codes::INVALID_PARAMS);
     }
 
     /// session.join answers with the from_end page, the cursor to page

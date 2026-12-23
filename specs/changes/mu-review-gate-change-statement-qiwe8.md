@@ -49,3 +49,7 @@ test author, the cross-run ledger, the convergence stop, orchestrate.sh changes.
 - Criterion 7 added after reading consensus.sh, before any implementation: the round-1 prompt
   is not what later rounds see. The statement therefore rides inside the first fence, and has
   to be unable to close it.
+- mu's own .ai-review.json does not get the `statement` entry in this change (operator,
+  2026-12-23): the mechanism merges switched off, and a later one-line change turns it on
+  once it has been tried on real mu branches. No criterion changes; criterion 5 is the one
+  that covers mu until then.

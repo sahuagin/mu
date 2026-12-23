@@ -162,6 +162,16 @@ review_size_gate_step() {
 }
 run_step "review-gate size gate" review_size_gate_step
 
+# Review-gate change-statement self-test (mu-review-gate-change-statement-qiwe8):
+# the statement helper sourced directly, and the gate's refusals against a
+# throwaway git repo. Every case ends before a reviewer runs — no model spend.
+review_statement_step() {
+  local t="$REPO_ROOT/scripts/tests/review-statement-test.sh"
+  [ -f "$t" ] || { printf "%s    review-statement-test.sh missing — skipping%s\n\n" "$C_DIM" "$C_OFF"; return 0; }
+  bash "$t"
+}
+run_step "review-gate change statement" review_statement_step
+
 # ci-aipr fast-path self-test (mu-ash9p): the live-seat quorum in converge.py
 # `agree`, and the ci-green marker gate. Synthetic seat files and a throwaway
 # git repo, so this costs no model spend either.

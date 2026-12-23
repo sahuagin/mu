@@ -193,5 +193,90 @@ else
   run_gate "C5 subject without statement config is not asked for one" 2 'no mu binary found' 'STATEMENT'
 fi
 
+# ── Part C: the prompt the panel is actually given ──────────────────────────
+# A copy of the gate with consensus.sh replaced by a stand-in that saves the
+# round-1 prompt and approves, and a stand-in `mu` so the gate finds a client.
+# No model is called. MU_REVIEW_PROVIDER names a hosted leaf so the gate's
+# ollama residency probe (a LAN read) does not run.
+ENGINE="$TMP/engine"; STUBBIN="$TMP/bin"; CAPTURE="$TMP/round1.prompt"
+mkdir -p "$ENGINE" "$STUBBIN"
+cp "$TEST_DIR/../ai-review.sh" "$TEST_DIR/../ai-review-system-prompt.txt" "$ENGINE/" 2>/dev/null
+cp -R "$TEST_DIR/../review-panel" "$TEST_DIR/../lib" "$ENGINE/"
+cat > "$ENGINE/review-panel/consensus.sh" <<'EOF_STUB'
+#!/bin/sh
+cp "$1" "$CAPTURE"
+echo "round 1: stand-in"
+echo "CONSENSUS approve"
+EOF_STUB
+printf '#!/bin/sh\necho NO_FINDINGS\n' > "$STUBBIN/mu"; chmod +x "$STUBBIN/mu"
+
+# run_engine <name> <expected-rc> [env...]: leaves the round-1 prompt in $CAPTURE
+run_engine() {
+  local name="$1" expected_rc="$2"; shift 2
+  local out rc
+  rm -f "$CAPTURE"
+  out=$(cd "$REPO" && env -i PATH="$STUBBIN:$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null MU_REVIEW_BASE=main MU_REVIEW_LOG="$LOGF" MU_REVIEW_NO_COLOR=1 MU_REVIEW_PROVIDER=openai-codex CAPTURE="$CAPTURE" "$@" "$ENGINE/ai-review.sh" 2>&1)
+  rc=$?
+  if [ "$rc" -ne "$expected_rc" ] || [ ! -s "$CAPTURE" ]; then bad "$name" "exit=$rc expected=$expected_rc capture=$([ -s "$CAPTURE" ] && echo yes || echo no) output: $out"; return 1; fi
+  ok "$name"
+}
+# What rounds 2 and later are given: the content of the first ```diff fence.
+# This is the extraction at scripts/review-panel/consensus.sh ("the review
+# material that convergence prompts quote"), repeated here because the
+# stand-in replaces that script.
+later_rounds_material() { awk '/^```diff/{f=1;next} /^```/{if(f)exit} f' "$CAPTURE"; }
+
+if command -v cargo >/dev/null 2>&1; then
+  printf 'SKIP: prompt cases — cargo is on PATH outside $HOME, so the gate would build mu\n' >&2
+  SKIP=$((SKIP + 5))
+else
+  # C3 + C7: the statement and its instruction reach round 1, and the
+  # statement is in what later rounds re-read, ahead of the diff.
+  fresh_branch; echo change > a.txt; mkdir -p specs/changes
+  printf '%s\n' "$GOOD_STATEMENT" > specs/changes/zz-add-a-ab12.md
+  commit_all "add a (zz-add-a-ab12)"
+  if run_engine "C3 a branch with a statement reaches the panel" 0; then
+    grep -q 'Judge the diff against those acceptance criteria' "$CAPTURE"; check "C3 round-1 prompt carries the instruction" $? "$(head -c 1500 "$CAPTURE")"
+    grep -q 'issue begins "STATEMENT: "' "$CAPTURE"; check "C3 round-1 prompt names the STATEMENT marker" $? "$(head -c 1500 "$CAPTURE")"
+    mat="$(later_rounds_material)"
+    grep -qF 'Closing a widget with a pending frame writes that frame.' <<<"$mat"; check "C7 later rounds are given the statement" $? "$mat"
+    grep -q '^diff --git a/a.txt' <<<"$mat"; check "C7 later rounds are still given the diff" $? "$mat"
+    st_line="$(grep -n '^CHANGE STATEMENT' <<<"$mat" | head -1 | cut -d: -f1)"; df_line="$(grep -n '^diff --git' <<<"$mat" | head -1 | cut -d: -f1)"
+    check "C3 the statement comes before the diff" $(( ${st_line:-99999} < ${df_line:-0} ? 0 : 1 )) "statement line=$st_line diff line=$df_line"
+  fi
+
+  # C7: a statement holding a markdown fence does not cut the diff out of
+  # what later rounds re-read.
+  fresh_branch; echo change > a.txt; mkdir -p specs/changes
+  printf '%s\n```\nfenced text\n```\n' "$GOOD_STATEMENT" > specs/changes/zz-add-a-ab12.md
+  commit_all "add a (zz-add-a-ab12)"
+  if run_engine "C7 a statement with a fence in it reaches the panel" 0; then
+    later_rounds_material | grep -q '^diff --git a/a.txt'; check "C7 the fence in the statement does not end the review material early" $? "$(later_rounds_material)"
+  fi
+
+  # C4: the chunked path's synthesis prompt carries the same instruction and
+  # the same statement, again inside the material later rounds re-read. A
+  # one-line cap with MU_REVIEW_CHUNK=1 is the documented way into that path.
+  fresh_branch; echo change > a.txt; mkdir -p specs/changes
+  printf '%s\n' "$GOOD_STATEMENT" > specs/changes/zz-add-a-ab12.md
+  commit_all "add a (zz-add-a-ab12)"
+  if run_engine "C4 a chunked review with a statement reaches the panel" 0 MU_REVIEW_MAX_DIFF_LINES=1 MU_REVIEW_CHUNK=1; then
+    grep -q 'Judge the diff against those acceptance criteria' "$CAPTURE"; check "C4 synthesis prompt carries the instruction" $? "$(head -c 1500 "$CAPTURE")"
+    mat="$(later_rounds_material)"
+    grep -qF 'Closing a widget with a pending frame writes that frame.' <<<"$mat"; check "C4 synthesis review material carries the statement" $? "$mat"
+    grep -q '^AGGREGATED LEAF FINDINGS:' <<<"$mat"; check "C4 synthesis review material still carries the leaf findings" $? "$mat"
+  fi
+
+  # C5: no `statement` in the template -> the prompt says nothing of one and
+  # the review material is the diff alone.
+  fresh_branch; echo change > a.txt
+  printf '%s\n' "$TEMPLATE_OFF" > .ai-review.json
+  commit_all "add a"
+  if run_engine "C5 a subject without statement config reaches the panel" 0; then
+    grep -qi 'change statement' "$CAPTURE"; check "C5 prompt has no statement wording" $(( $? == 0 ? 1 : 0 )) "$(grep -i 'change statement' "$CAPTURE")"
+    [ "$(later_rounds_material | head -1 | cut -c1-10)" = "diff --git" ]; check "C5 review material starts at the diff" $? "$(later_rounds_material | head -3)"
+  fi
+fi
+
 printf '\nreview-statement-test: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" -eq 0 ]

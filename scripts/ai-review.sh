@@ -210,11 +210,13 @@
 # The log carries every reviewer's verdict: one {"event":"reviewer",...} line per
 # reviewer that RAN plus one {"event":"panel",...} summary with the outcome and all
 # three slots (r3_verdict is "" when the tiebreaker did not run). The panel line
-# carries "mode":"single_shot"|"chunked"|"size" so dashboards can tell the paths
+# carries "mode":"single_shot"|"chunked"|"size"|"statement" so dashboards can tell the paths
 # apart; a "size" line is a SIZE block (fields: why, measure, cap, lines, line_cap,
 # override, override_kind — override true means the operator continued past the
 # block, override_kind "chunk" / "size-override" / "override" says how; one line
-# per run). A "size-check" line means MU_REVIEW_SIZE_CHECK_ONLY stopped the run
+# per run). A "statement" line is a STATEMENT block: the branch has no usable
+# change statement (fields: why, base, files_changed; it has no override, so no
+# override fields). A "size-check" line means MU_REVIEW_SIZE_CHECK_ONLY stopped the run
 # after the size gate: NO review happened (outcome "NO_REVIEW", exit 4).
 # Chunked mode additionally writes one {"event":"leaf",...} line per leaf that
 # returned usable findings and one {"event":"leaf_error",...} per leaf that did not.
@@ -524,7 +526,7 @@ SUBJECT_FILE="${MU_REVIEW_SUBJECT_FILE:-$ROOT/.ai-review.json}"
 _subj_example='{
   "project_desc": "mu (a Rust agent runtime)",
   "spec": { "id_pattern": "mu-[0-9]{3}", "dir": "specs/" },
-  "statement": { "id_pattern": "mu-[a-z0-9][a-z0-9.-]*", "dir": "specs/changes/" }
+  "statement": { "id_pattern": "mu-[a-z0-9][a-z0-9.-]*[a-z0-9]", "dir": "specs/changes/" }
 }
   ("statement" is optional: with it, a branch must carry a change statement;
    see scripts/review-panel/statement.sh)'
@@ -548,10 +550,12 @@ else
   # No-jq fallback: extract the known scalar fields. Handles plain JSON
   # strings (no embedded \-escapes); jq is the path for anything fancier.
   _subj_str() { grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"" "$SUBJECT_FILE" | head -1 | sed -E 's/^.*:[[:space:]]*"(.*)"$/\1/'; }
-  # _subj_in <object> <key>: the first <key> AFTER the opening of <object>.
-  # "spec" and "statement" both hold id_pattern and dir, so a bare first-match
-  # would hand one object the other's value whenever it came second in the file.
-  _subj_in() { tr '\n' ' ' < "$SUBJECT_FILE" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*{//p" | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"" | head -1 | sed -E 's/^.*:[[:space:]]*"(.*)"$/\1/'; }
+  # _subj_in <object> <key>: <key> inside <object> and nowhere else. "spec"
+  # and "statement" both hold id_pattern and dir, so the reader has to stop at
+  # the object's own closing brace: a field one object lacks must come back
+  # empty (and be refused below), never answered from the other object.
+  . "$AI_REVIEW_DIR/review-panel/subject-template.sh" || { echo "${C_RED}ai-review: missing scripts/review-panel/subject-template.sh beside this script${C_OFF}" >&2; exit 2; }
+  _subj_in() { subject_object_field "$SUBJECT_FILE" "$1" "$2"; }
   PROJECT_DESC="$(_subj_str project_desc)"
   SPEC_ID_PATTERN="$(_subj_in spec id_pattern)"
   SPEC_DIR="$(_subj_in spec dir)"
@@ -569,6 +573,11 @@ fi
 if [ -n "$STATEMENT_CONFIGURED" ]; then
   [ -n "$STATEMENT_ID_PATTERN" ] || subject_die "subject template field missing/empty: statement.id_pattern"
   [ -n "$STATEMENT_DIR" ]        || subject_die "subject template field missing/empty: statement.dir"
+  # grep exits 2 for a pattern it cannot compile. Caught here because the
+  # lookup below would otherwise find no ids and tell the author to write a
+  # statement, when the fault is in the template.
+  _st_rc=0; printf '' | grep -qE -- "$STATEMENT_ID_PATTERN" 2>/dev/null || _st_rc=$?
+  [ "$_st_rc" -lt 2 ] || subject_die "subject template field statement.id_pattern is not a valid regular expression: $STATEMENT_ID_PATTERN"
   STATEMENT_DIR="${STATEMENT_DIR%/}/"   # one trailing slash, as for SPEC_DIR below
 fi
 # Normalize SPEC_DIR to exactly one trailing slash. The lookup below builds the
@@ -612,11 +621,22 @@ statement_block() { # $1=one-line reason; the detail lines come on stdin
   exit 1
 }
 if [ -n "$STATEMENT_CONFIGURED" ]; then
+  # A failed read is its own fault (exit 2), not "no bead id": the author
+  # cannot fix an unreadable range by writing a statement.
+  # stderr goes to a file of its own so a warning on a successful read is not
+  # searched for bead ids.
+  _st_rc=0; _st_err="$(mktemp "${TMPDIR:-/tmp}/ai-review-statement-err.XXXXXX")"
   if [ -n "$IS_JJ" ]; then
-    _st_msgs="$(jj log -r "($BASE)..($HEADREV)" --no-graph -T 'description ++ "\n"' 2>/dev/null)"
+    _st_msgs="$(jj log -r "($BASE)..($HEADREV)" --no-graph -T 'description ++ "\n"' 2>"$_st_err")" || _st_rc=$?
   else
-    _st_msgs="$(git log --format=%B "$BASE..$HEADREV" 2>/dev/null)"
+    _st_msgs="$(git log --format=%B "$BASE..$HEADREV" 2>"$_st_err")" || _st_rc=$?
   fi
+  if [ "$_st_rc" -ne 0 ]; then
+    echo "${C_RED}ai-review: could not read the commit messages of $BASE..$HEADREV to find the change statement (exit $_st_rc): $(head -3 "$_st_err" | paste -sd' ' -)${C_OFF}" >&2
+    rm -f "$_st_err"
+    exit 2
+  fi
+  rm -f "$_st_err"
   _st_ids="$(printf '%s\n' "$_st_msgs" | grep -oE "$STATEMENT_ID_PATTERN" | sort -u || true)"
   [ -n "$_st_ids" ] || statement_block "no bead id matching /$STATEMENT_ID_PATTERN/ in the commit messages of $BASE..$HEADREV, so there is no statement file to look for" </dev/null
   _st_tried=""; _st_bad=""
@@ -647,10 +667,14 @@ EOF_ST
   fi
   # Bounded like the spec context in chunked mode: the statement is meant to
   # be short, and an unbounded one would crowd the diff out of the window.
-  if [ "$(printf '%s' "$STATEMENT_TEXT" | wc -c)" -gt 20000 ]; then
-    STATEMENT_TEXT="$(printf '%s' "$STATEMENT_TEXT" | head -c 20000)
-[change statement truncated at 20000 bytes]"
-    echo "${C_YEL}ai-review: change statement is over 20000 bytes; reviewers get the first 20000.${C_OFF}" >&2
+  # A constant, not a setting: a statement is a page (this repo's own is under
+  # 5000 bytes), and one that needs more than four times that is a design
+  # document, which belongs in specs/ and is named from the statement.
+  STATEMENT_MAX_BYTES=20000
+  if [ "$(printf '%s' "$STATEMENT_TEXT" | wc -c)" -gt "$STATEMENT_MAX_BYTES" ]; then
+    STATEMENT_TEXT="$(printf '%s' "$STATEMENT_TEXT" | head -c "$STATEMENT_MAX_BYTES")
+[change statement truncated at $STATEMENT_MAX_BYTES bytes]"
+    echo "${C_YEL}ai-review: change statement is over $STATEMENT_MAX_BYTES bytes; reviewers get the first $STATEMENT_MAX_BYTES.${C_OFF}" >&2
   fi
 fi
 STATEMENT_CLAUSE="$(statement_clause "$STATEMENT_TEXT")"

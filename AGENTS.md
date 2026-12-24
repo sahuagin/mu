@@ -111,6 +111,23 @@ The `mu` CLI subcommands: `serve` (daemon), `ask` (one-shot), `resume`, `recover
   that times out is not retried once the running count of leaf calls has reached
   the cap (that leaf is recorded as unreviewed). The conformance seam is skipped
   when this file declares no *Architecture invariants*.
+- **The gate can require a change statement.** In a repo whose
+  `.ai-review.json` has a `statement` entry (`id_pattern` and `dir`), `ci-aipr`
+  BLOCKs, before the build and any reviewer, a branch with no
+  `<dir><bead-id>.md` for a bead id named in its commit messages. mu itself
+  does not have the entry yet: the requirement is off here until it has been
+  tried on real mu branches, and switching it on is a one-line change to
+  `.ai-review.json` (`"statement": { "id_pattern": "mu-[a-z0-9][a-z0-9.-]*[a-z0-9]", "dir": "specs/changes/" }`).
+  The file has three sections: `## Problem`,
+  `## Approach`, and `## Acceptance criteria` (numbered; each says what must be
+  true and where that expectation comes from: a spec section, a runbook,
+  existing code). Reviewers get it in every round and judge the diff against
+  the criteria; a reviewer who thinks a criterion is wrong reports a finding
+  that begins `STATEMENT:`. Write it when you know enough to state the
+  criteria, and amend it with a one-line reason when the work teaches you
+  something. The format and the reviewer wording are in
+  `scripts/review-panel/statement.sh`. Where the requirement is on there is no
+  override.
 - **Increments are capped.** `ci-aipr` BLOCKs a diff over
   `MU_REVIEW_MAX_DIFF_LINES` (default 2000 reviewable lines; lockfiles and
   binary/media files don't count) with a SIZE finding and suggested split points.

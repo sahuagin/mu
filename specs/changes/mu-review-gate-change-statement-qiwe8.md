@@ -38,11 +38,20 @@ test author, the cross-run ledger, the convergence stop, orchestrate.sh changes.
 5. A subject template with no `statement` key produces a prompt byte-identical to today's.
    Source: the spline-connect port and other subjects must not break on upgrade.
 6. A template with `statement` present but dir or id_pattern empty is refused at preflight,
-   like the existing spec.* fields.
-   Source: existing subject_die behaviour for spec.dir / spec.id_pattern.
+   like the existing spec.* fields. This holds with and without jq installed, and whatever
+   order the objects come in: a field the `statement` object lacks is never answered from
+   another object in the file.
+   Source: existing subject_die behaviour for spec.dir / spec.id_pattern; AGENTS.md
+   invariant 7 (a misconfiguration is a refusal to start).
 7. The statement reaches convergence rounds 2 and later, not only round 1.
    Source: scripts/review-panel/consensus.sh carries only the first ```diff fence of the
    round-1 prompt into later rounds (line 92), so anything outside that fence is lost.
+
+8. A fault in finding the statement is reported as that fault, at exit 2, and not as a
+   missing statement: a statement.id_pattern that is not a valid regular expression is
+   refused at preflight naming the field, and a failure to read the branch's commit
+   messages names the range that could not be read.
+   Source: AGENTS.md invariant 7 (report a fault as itself, name the thing that faulted).
 
 ## Amendments
 
@@ -53,3 +62,7 @@ test author, the cross-run ledger, the convergence stop, orchestrate.sh changes.
   2026-12-23): the mechanism merges switched off, and a later one-line change turns it on
   once it has been tried on real mu branches. No criterion changes; criterion 5 is the one
   that covers mu until then.
+- Criterion 6 widened and criterion 8 added after review board run 1 (PR #850, 2026-12-24).
+  The no-jq template parser read past the end of the `statement` object and took a missing
+  field from `spec`; the tests had only run the jq path. The board also found that an
+  unreadable commit range and an invalid id_pattern were both reported as "no bead id".

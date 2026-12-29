@@ -9,5 +9,13 @@
 //!   with marked continuations, CR/LF injection prevention for the target, the
 //!   body and the message id alike, and the `+mu.id` client tag only when
 //!   message-tags is negotiated.
+//! - [`casemap`] — the server's CASEMAPPING and name folding under it.
+//! - [`nick`] — the RFC 2812 nickname grammar, the one check before a nick is
+//!   interpolated into a protocol line.
+//! - [`sasl`] — the SASL mechanisms a connection can authenticate with, and
+//!   the redacting [`sasl::Secret`] a password is held in.
 
+pub mod casemap;
 pub mod framing;
+pub mod nick;
+pub mod sasl;

@@ -38,73 +38,10 @@ use tokio_rustls::rustls::sign::CertifiedKey;
 
 use crate::transport::{CaFault, TlsTrust};
 
-/// A credential value that must never be logged. `Debug` redacts it; the plain
-/// value is reachable only through [`Secret::expose`], which callers use when
-/// they actually authenticate.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
-
-impl Secret {
-    /// Wrap a credential value. Used by config loading and by callers that hold
-    /// a password from another source (e.g. constructing an [`IrcConfig`]
-    /// directly). The value is redacted in `Debug` from this point on.
-    pub fn new(value: impl Into<String>) -> Self {
-        Secret(value.into())
-    }
-
-    /// The secret bytes, for the one place that authenticates. Kept off `Debug`
-    /// and `Display` on purpose.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-/// A resolved SASL PLAIN credential pair. Present only when the operator
-/// configured SASL; absent means no SASL.
-#[derive(Clone, Debug)]
-pub struct SaslCreds {
-    pub user: String,
-    /// Redacting wrapper — never printed by `Debug`.
-    pub password: Secret,
-}
-
-/// How a connection authenticates, when it does.
-///
-/// Two mechanisms, for two kinds of connection. The gateway's own connection
-/// uses PLAIN with an operator-supplied password. A PUPPET uses EXTERNAL: its
-/// credential is the TLS client certificate for its leased slot, so no secret
-/// exists to configure, store or leak.
-///
-/// Verified against Ergo 2.19: certfp matches a FINGERPRINT rather than a
-/// chain (self-signed per-slot certs suffice, no CA), and the mapping is one
-/// account per certificate — registering a second account on a known
-/// fingerprint is refused, and `authzid` must equal `authcid`.
-#[derive(Clone, Debug)]
-pub enum SaslMethod {
-    /// `AUTHENTICATE PLAIN` with a configured user and password.
-    Plain(SaslCreds),
-    /// `AUTHENTICATE EXTERNAL`: the credential is the TLS client certificate
-    /// presented during the handshake, so this variant carries no secret.
-    ///
-    /// Reached by a leased puppet: `Spawn::leased` (via
-    /// `Executor::connect_leased`) hands the slot's credential to the
-    /// transport, which builds the client side with it, and the task
-    /// registers with EXTERNAL. Nothing else constructs it.
-    ///
-    /// The account is sent as the authzid rather than `+` deliberately. `+`
-    /// would let the server pick whatever account the certificate maps to,
-    /// which silently succeeds when a cert has been filed under the wrong slot
-    /// name — the puppet would then speak as a different agent's slot. Naming
-    /// it makes that case fail loudly, as `authcid and authzid must be the
-    /// same`, at connect rather than in a channel.
-    External { account: String },
-}
+// Moved to `mu-irc-core` (spec mu-051 §14) and re-exported here, so
+// `crate::config::Secret` and the rest name the same items as before.
+pub use mu_irc_core::nick::{validate_nick, NickFault, NICK_MAX_LEN};
+pub use mu_irc_core::sasl::{SaslCreds, SaslMethod, Secret};
 
 /// The validated `[irc]` configuration. `Debug` is safe to log: the only secret
 /// it holds is inside [`Secret`], which redacts.
@@ -575,88 +512,6 @@ pub enum SlotCertFault {
     Mismatch,
 }
 
-/// The longest nickname this gateway will register. RFC 1459 caps a nick at 9
-/// characters and modern servers advertise `NICKLEN` well above that, so the
-/// limit here is only a sanity bound: it keeps a pathological value from being
-/// interpolated into `NICK`/`USER` and blowing the 512-byte line budget before
-/// the server ever sees it.
-pub const NICK_MAX_LEN: usize = 32;
-
-/// Why a nickname cannot be used. Each variant is a fixed phrase and carries no
-/// part of the offending value, so it composes into a value-free diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum NickFault {
-    #[error("it is empty")]
-    Empty,
-    #[error("it is longer than {} characters", NICK_MAX_LEN)]
-    TooLong,
-    #[error("it contains a non-ASCII character, and an RFC 2812 nickname is ASCII")]
-    NotAscii,
-    #[error("it does not begin with a letter or one of `[ ] \\ ` _ ^ {{ | }}`")]
-    BadStart,
-    #[error(
-        "it contains a character that is not a letter, a digit, `-`, \
-         or one of `[ ] \\ ` _ ^ {{ | }}`"
-    )]
-    BadCharacter,
-}
-
-/// The RFC 2812 `special` set — `%x5B-60` and `%x7B-7D`, i.e. the nine
-/// characters `[`, `]`, `\`, `` ` ``, `_`, `^`, `{`, `|`, `}`. On IRC these are
-/// ordinary nickname characters rather than punctuation: `{}|^` are the
-/// case-folded twins of `[]\~` (see [`crate::mapping`]), which is exactly why
-/// the same nick may be spelled with either.
-fn is_nick_special(b: u8) -> bool {
-    matches!(
-        b,
-        b'[' | b']' | b'\\' | b'`' | b'_' | b'^' | b'{' | b'|' | b'}'
-    )
-}
-
-/// Check that `nick` is a usable IRC nickname, per the RFC 2812 grammar:
-///
-/// ```text
-/// nickname = ( letter / special ) *( letter / digit / special / "-" )
-/// special  = %x5B-60 / %x7B-7D   ; "[", "]", "\", "`", "_", "^", "{", "|", "}"
-/// ```
-///
-/// with the RFC's 9-character bound relaxed to [`NICK_MAX_LEN`], since modern
-/// servers advertise `NICKLEN` well above nine.
-///
-/// This is the ONE rule, shared by config loading and by
-/// [`crate::adapter::Registration::start`]: `IrcConfig` is a public struct that
-/// a caller can build without going through [`load_irc`], so the adapter cannot
-/// assume the loader vetted the nick before it is interpolated into `NICK` and
-/// `USER`. Taking the grammar whole rather than blacklisting the dangerous
-/// bytes is what makes that safe by construction: CR and LF (which would append
-/// whole extra protocol lines), NUL, a space or a `,` (which would silently
-/// change which parameter the server reads) and a leading `:` (a trailing-
-/// parameter marker) are all outside the grammar, and so is everything nobody
-/// has thought of yet.
-pub fn validate_nick(nick: &str) -> Result<(), NickFault> {
-    if nick.is_empty() {
-        return Err(NickFault::Empty);
-    }
-    if nick.len() > NICK_MAX_LEN {
-        return Err(NickFault::TooLong);
-    }
-    if !nick.is_ascii() {
-        return Err(NickFault::NotAscii);
-    }
-    // ASCII from here, so bytes and characters are the same thing.
-    let bytes = nick.as_bytes();
-    if !(bytes[0].is_ascii_alphabetic() || is_nick_special(bytes[0])) {
-        return Err(NickFault::BadStart);
-    }
-    if !bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || is_nick_special(b) || b == b'-')
-    {
-        return Err(NickFault::BadCharacter);
-    }
-    Ok(())
-}
-
 /// The raw `[irc]` section as it appears in TOML, before validation. Every
 /// field is optional so that a missing *required* field produces a precise
 /// [`ConfigError::MissingField`] rather than a generic deserialization error,
@@ -1014,7 +869,7 @@ fn validate(raw: IrcRaw) -> Result<IrcConfig, ConfigError> {
         (None, None, None) => None,
         (Some(user), Some(pw), None) => Some(SaslCreds {
             user,
-            password: Secret(pw),
+            password: Secret::new(pw),
         }),
         (Some(user), None, Some(file)) => Some(SaslCreds {
             user,
@@ -1516,7 +1371,7 @@ fn read_password_file(file: &str) -> Result<Secret, ConfigError> {
     if pw.is_empty() {
         return Err(ConfigError::SaslMissingPassword);
     }
-    Ok(Secret(pw))
+    Ok(Secret::new(pw))
 }
 
 #[cfg(test)]

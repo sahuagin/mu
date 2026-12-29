@@ -21,6 +21,9 @@
 //!   interpolated into a protocol line.
 //! - [`sasl`] — the SASL mechanisms a connection can authenticate with, and
 //!   the redacting [`sasl::Secret`] a password is held in.
+//! - [`transport`] — one TCP connection, TLS by default, split into a line
+//!   reader and a bounded line writer; what a server certificate is verified
+//!   against ([`transport::TlsTrust`]) and the client certificate presented.
 
 pub mod adapter;
 pub mod casemap;
@@ -28,3 +31,4 @@ pub mod credential;
 pub mod framing;
 pub mod nick;
 pub mod sasl;
+pub mod transport;

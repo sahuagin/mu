@@ -5,7 +5,7 @@
 # harmless, and the rule that they are never used outside the test suite: see
 # README.md alongside.
 #
-#   sh crates/mu-irc-gateway/tests/fixtures/make-tls-fixtures.sh
+#   sh crates/mu-irc-core/tests/fixtures/make-tls-fixtures.sh
 #
 # The CA key is created in a temp directory that the trap below removes; only
 # the CA certificate, the leaf, and the leaf's key land next to this script.

@@ -4352,12 +4352,24 @@ mod tests {
 
     const SLOT_PEMS: [(&str, &str); 2] = [
         (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/slot-a.pem"),
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/slot-a.key.pem"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../mu-irc-core/tests/fixtures/slot-a.pem"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../mu-irc-core/tests/fixtures/slot-a.key.pem"
+            ),
         ),
         (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/slot-b.pem"),
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/slot-b.key.pem"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../mu-irc-core/tests/fixtures/slot-b.pem"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../mu-irc-core/tests/fixtures/slot-b.key.pem"
+            ),
         ),
     ];
 

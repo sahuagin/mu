@@ -15,3 +15,7 @@ rust-version.workspace = true
 [dependencies]
 # The error enums the moved modules already derive.
 thiserror = { workspace = true }
+# The client credential's PEM reading and its cert/key pair check — the same
+# rustls the transport dials with.
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }

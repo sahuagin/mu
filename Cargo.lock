@@ -2168,6 +2168,7 @@ dependencies = [
 name = "mu-irc-core"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "rustls-pki-types",
  "thiserror 1.0.69",
  "tokio-rustls",

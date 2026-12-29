@@ -66,6 +66,22 @@ pub struct IrcConfig {
     pub puppets: PuppetsConfig,
 }
 
+// What `mu-irc-core`'s registration reads from a connection's configuration.
+impl mu_irc_core::adapter::ConnectConfig for IrcConfig {
+    fn server(&self) -> &str {
+        &self.server
+    }
+    fn tls(&self) -> bool {
+        self.tls
+    }
+    fn nick(&self) -> &str {
+        &self.nick
+    }
+    fn sasl_plain(&self) -> Option<&SaslCreds> {
+        self.sasl.as_ref()
+    }
+}
+
 /// The validated `[irc.puppets]` table: one IRC nick per live agent, operated
 /// by the gateway over its own connection (design:
 /// `specs/plans/mu-irc-gateway-v1-puppets.md`). Every field has a default, so

@@ -9,6 +9,11 @@
 //!   with marked continuations, CR/LF injection prevention for the target, the
 //!   body and the message id alike, and the `+mu.id` client tag only when
 //!   message-tags is negotiated.
+//! - [`adapter`] — a single-connection registration/capability state machine
+//!   over a small [`adapter::Transport`] seam: CAP negotiation, SASL (PLAIN or
+//!   EXTERNAL, refused over cleartext), optional message-tags/account
+//!   capabilities, and live `CASEMAPPING`/`CHANNELLEN` from ISUPPORT. It opens
+//!   no socket.
 //! - [`casemap`] — the server's CASEMAPPING and name folding under it.
 //! - [`credential`] — a TLS client certificate and key, loaded and checked to
 //!   be a usable pair (what SASL EXTERNAL presents).
@@ -17,6 +22,7 @@
 //! - [`sasl`] — the SASL mechanisms a connection can authenticate with, and
 //!   the redacting [`sasl::Secret`] a password is held in.
 
+pub mod adapter;
 pub mod casemap;
 pub mod credential;
 pub mod framing;

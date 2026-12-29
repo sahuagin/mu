@@ -19,3 +19,6 @@ thiserror = { workspace = true }
 # rustls the transport dials with.
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+# SASL response encoding in the adapter's registration state machine (base64 of
+# the `authzid \0 authcid \0 password` frame).
+base64 = { workspace = true }

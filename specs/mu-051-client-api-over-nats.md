@@ -452,7 +452,9 @@ daemon. Spawning a private daemon remains a convenience for `mu ask` and tests.
 
 `mu-irc-gateway` is frozen. Its IRC plumbing (adapter: registration, SASL, caps,
 ISUPPORT; transport; framing; membership; channel reconciler) is reusable and moves
-to a crate the new IRC client builds on (working name `mu-irc-core`). Its mesh-DM
+to a crate the new IRC client builds on, `mu-irc-core` (built, mu-ll0kc: framing, the
+registration adapter, the TLS line transport and the types they need; membership
+and the channel reconciler stay in the gateway until a client needs them). Its mesh-DM
 bridge (routing, outbound addressing, puppets, topics from labels, SETNAME,
 RELAYMSG) is agent messaging and keeps running as-is (ruling 6). mu-dialogue and the daemon's mesh DM / mailbox stay as they are
 (agent-to-agent; out of scope).

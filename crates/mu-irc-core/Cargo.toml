@@ -1,0 +1,17 @@
+[package]
+name = "mu-irc-core"
+description = "IRC client plumbing shared by mu's IRC programs: line framing, registration, the TLS line transport."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+# mu-051 §14: the IRC plumbing that mu-irc-gateway built and the mu-051 IRC
+# client also needs. It knows nothing about the mesh, NATS, or mu sessions — a
+# dependency on mu-dialogue or mu-core here means something landed in the wrong
+# crate.
+[dependencies]
+# The error enums the moved modules already derive.
+thiserror = { workspace = true }

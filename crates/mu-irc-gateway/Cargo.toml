@@ -22,6 +22,11 @@ name = "mu-irc-gateway"
 path = "src/main.rs"
 
 [dependencies]
+# The IRC plumbing this crate built and now shares with the mu-051 IRC client
+# (spec mu-051 §14). Its modules are re-exported at this crate's root under
+# their old names, so `crate::framing` and `mu_irc_gateway::framing` still
+# resolve.
+mu-irc-core = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }

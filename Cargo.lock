@@ -2165,6 +2165,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mu-irc-core"
+version = "0.0.1"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "mu-irc-gateway"
 version = "0.0.1"
 dependencies = [
@@ -2174,6 +2181,7 @@ dependencies = [
  "blake3",
  "clap",
  "mu-dialogue",
+ "mu-irc-core",
  "mu-peer",
  "reqwest 0.12.28",
  "rustls-native-certs",

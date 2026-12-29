@@ -83,7 +83,6 @@
 pub mod adapter;
 pub mod bridge;
 pub mod config;
-pub mod framing;
 pub mod mapping;
 pub mod membership;
 pub mod outbound;
@@ -93,6 +92,11 @@ pub mod routing;
 pub mod slots;
 pub mod topics;
 pub mod transport;
+
+// Moved to `mu-irc-core` (spec mu-051 §14) and re-exported under the old
+// module path, so every `crate::framing::…` and `mu_irc_gateway::framing::…`
+// names the same items as before.
+pub use mu_irc_core::framing;
 
 pub use adapter::{
     AdapterError, Clock, ConnectRequest, Diagnostic, FixedClock, IrcMessage, IsupportSettings,

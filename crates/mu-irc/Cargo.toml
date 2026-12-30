@@ -12,6 +12,10 @@ rust-version.workspace = true
 name = "mu_irc"
 path = "src/lib.rs"
 
+[[bin]]
+name = "mu-irc"
+path = "src/bin/mu-irc.rs"
+
 [dependencies]
 # Registration, the TLS line transport and framing. This client is the second
 # program built on it; mu-irc-gateway (the mesh-DM bridge) is the first.
@@ -28,6 +32,8 @@ tokio = { workspace = true }
 futures = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+clap = { workspace = true }
+tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 

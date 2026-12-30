@@ -441,6 +441,24 @@ daemon. Spawning a private daemon remains a convenience for `mu ask` and tests.
   subscribe right on `mu.api.v1.*.*.evt.>`. When agents need to share, the operator
   tells them to talk, and they use mesh DM / mu-dialogue, which stays (ruling 6).
 
+  **Built so far (P9, `mu-irc`): the status view.** One connection, one nick,
+  settings in `[irc]` of mu's config (`server`, `nick`, `operator`; TLS on by
+  default, `tls_ca_file`, `sasl_user` + `sasl_password_file`), the NATS address from
+  `[mesh] nats_url`. In a query, `list` answers with one line per live session
+  (the selection and order of `mu live-sessions`, §7), `list all` includes workers
+  and one-shot sessions, and it says when a session starts, starts waiting on the
+  operator, fails or ends. Two rules decide who gets session lines, since they
+  carry working directories and prompts (ruling 5):
+  - A query is answered only when the server's `account-tag` on it names
+    `[irc] operator`. A nick proves nothing. Anyone else gets one NOTICE refusal;
+    a server that did not grant `account-tag` leaves nobody answerable.
+  - Unprompted lines go to the nick the operator last spoke from on this
+    connection, and only while the server's `MONITOR` says that nick is still
+    online. When it goes offline or is renamed, updates stop until the operator
+    speaks again; a server without `MONITOR` gets none. So after `mu-irc`
+    reconnects, the operator hears nothing unprompted until they say something
+    to it. Changes that happen while there is no IRC connection are not replayed.
+
   **What gets a line (proposed default; to settle when the IRC client is built):**
   the operator's prompt; the final assistant text of each turn, split to IRC line
   length; one line per tool call (`tool name: short argument summary`, e.g. the
@@ -478,7 +496,7 @@ before it is checked at the desk with the `nats` CLI or `mu live-sessions`.
 | P6 | Commands in: a NATS request/reply adapter over `ingest`, read-only methods first (`session.list`, `session.events`, `stats`), and the join registration that returns the newest page (§6, §9). Split: P6a the adapter, speaking the §5 envelope with the §11 capability checked per command (built; stdio keeps its framing until P5); P6b the join registration, `session.join` (built, §9) | a non-spawning client reaches `ingest` with journaling intact | `nats req` from a second machine | `ingest` assumes a connection lifetime it shouldn't |
 | P7 | Prompting over NATS: `ask_session` (+ interjection) on the adapter | a remote prompt is a real turn | `nats req` a prompt, watch P4 events | interjection semantics differ per adapter (found: they cannot; an ask that lands mid-turn is folded in by the agent loop, after the adapter, so every adapter gets the same interjection) |
 | P8 | Approvals as state: persisted prompt, `mu_approvals`, the declared `approver`, `wait` default for interactive, configurable bound otherwise, `input_resolved`, attention event (§8, §10). Built in three: P8a the prompt and `input_resolved` in the log, answering over NATS; P8b the declared approver, `wait`, the bound from config, the attention event; P8c `mu_approvals` and `session.approvals.list` | approvals can outlive the 180 s oneshot | raise one, answer via `nats req` from another box | the oneshot is load-bearing elsewhere |
-| P9 | IRC client v0: status view from P2 | the IRC client's shape on `mu-irc-core` | the phone shows sessions | — |
+| P9 | IRC client v0: status view from P2 (built: `mu-irc`, §13; checked against a local Ergo and NATS, not yet from the phone) | the IRC client's shape on `mu-irc-core` | the phone shows sessions | — |
 | P10 | IRC: a query buffer per session rendering P4 events | rendering rules (§13) | watch a turn on the phone | — |
 | P11 | IRC: prompt + approve from the buffer | the loop closes | answer an approval from the phone | — |
 

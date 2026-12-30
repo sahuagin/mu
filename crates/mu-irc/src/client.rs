@@ -5,15 +5,19 @@
 //! [`run`] keeps one up: connect, serve, wait, again.
 //!
 //! **Who is answered.** A query is answered only when the server's
-//! `account-tag` on it names `[irc] operator`. A nick proves nothing, and a
-//! server that did not grant `account-tag` leaves nobody answerable; both are
-//! said to the sender (once each) and logged.
+//! `account-tag` on it names `[irc] operator`. A nick proves nothing; anyone
+//! else is told so once and logged. A server that does not grant
+//! `account-tag` leaves nobody answerable, so the client refuses to run on
+//! one ([`Unusable::NoAccountTag`]) instead of staying connected for nobody.
 //!
 //! **Who is told unprompted.** Changes go to the nick the operator last spoke
-//! from on this connection, and only while the server's `MONITOR` says that
-//! nick is still online: when it goes offline or is renamed, somebody else
-//! could take it, so updates stop until the operator speaks again. A server
-//! without `MONITOR` gets no unprompted lines at all, and `help` says so.
+//! from on this connection, and only while the server is watching that nick
+//! for us: delivery starts when the server confirms the `MONITOR` entry
+//! (730), and stops when it says the nick went offline or was renamed (731),
+//! since somebody else could take it, until the operator speaks again. Only
+//! that one nick is ever on the monitor list; an entry the server refuses
+//! (734) is logged and nothing is sent unprompted. A server without `MONITOR`
+//! gets no unprompted lines at all, and `help` says so.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -38,6 +42,18 @@ const MAX_LIST_LINES: usize = 40;
 /// flood itself off the server.
 const MAX_REFUSALS: usize = 64;
 
+/// Why this client cannot do its job on this server at all. Reconnecting
+/// changes nothing, so [`serve_connection`] and [`run`] end with it.
+#[derive(Debug, thiserror::Error)]
+pub enum Unusable {
+    #[error(
+        "the IRC server {server} did not grant the account-tag capability, so no sender can be \
+         identified and nobody would be answered; enable account-tag on the server (it is part \
+         of IRCv3 and on by default in Ergo) or point [irc] server at one that has it"
+    )]
+    NoAccountTag { server: String },
+}
+
 /// Where the fleet registry is read from. [`RegistryReader`] in production; a
 /// fixed value in tests.
 pub trait Source {
@@ -54,9 +70,13 @@ impl Source for RegistryReader {
 struct Live {
     /// The nick the server gave us (the welcome names it).
     self_nick: String,
-    /// The nick the operator last spoke from, while MONITOR has not said it
-    /// went away.
+    /// The nick unprompted lines go to: the one the operator last spoke
+    /// from, once the server confirmed it is watching it and until it says
+    /// the nick went away.
     operator_nick: Option<String>,
+    /// The nick the operator last spoke from, while the server has not yet
+    /// answered our MONITOR for it. Nothing is sent to it unprompted.
+    pending_nick: Option<String>,
     /// The server advertises MONITOR.
     monitor: bool,
     /// Strangers already told they are not answered.
@@ -105,8 +125,9 @@ fn say(writer: &mut LineWriter, voice: Voice, target: &str, body: &str) -> Resul
 /// One connection, from registration until it ends.
 ///
 /// `Ok(why)` is a connection that ended and can be replaced. `Err` is a fault
-/// no reconnect fixes: settings the server cannot be registered with, or the
-/// registry watch ending.
+/// no reconnect fixes: settings the server cannot be registered with, a
+/// server this client cannot work on ([`Unusable`]), or the registry watch
+/// ending.
 pub async fn serve_connection<S, C>(
     conn: Connection,
     settings: &Settings,
@@ -129,6 +150,7 @@ where
     let mut live = Live {
         self_nick: settings.nick.clone(),
         operator_nick: None,
+        pending_nick: None,
         monitor: false,
         refused: HashSet::new(),
     };
@@ -153,17 +175,26 @@ where
                 if let Err(why) = handled {
                     return Ok(why);
                 }
+                // Capabilities are fixed at registration: a connection that
+                // came up without account-tag can never answer anyone.
+                if reg.is_ready() && !reg.negotiated().account_tag {
+                    return Err(Unusable::NoAccountTag {
+                        server: settings.server.clone(),
+                    }
+                    .into());
+                }
             }
             change = changes.next() => {
                 let change = change.ok_or_else(|| anyhow!("the registry watch ended"))??;
-                let Some(text) = tracker.on_change(&change, now_ms()) else {
-                    continue;
-                };
+                let lines = tracker.on_change(&change, now_ms());
                 if !reg.is_ready() || !live.monitor {
                     continue;
                 }
-                if let Some(nick) = live.operator_nick.clone() {
-                    if let Err(why) = say(&mut writer, Voice::Message, &nick, &text) {
+                let Some(nick) = live.operator_nick.clone() else {
+                    continue;
+                };
+                for text in &lines {
+                    if let Err(why) = say(&mut writer, Voice::Message, &nick, text) {
                         return Ok(why);
                     }
                 }
@@ -197,8 +228,12 @@ async fn on_message<S: Source>(
             live.self_nick.clone_from(given);
         }
     }
-    if msg.command == "005" && msg.params.iter().any(|t| token_is(t, "MONITOR")) {
+    if msg.command == "005" && !live.monitor && msg.params.iter().any(|t| token_is(t, "MONITOR")) {
         live.monitor = true;
+        // The list must hold only the operator's current nick. A server that
+        // keeps a client's state across connections may hand back an old
+        // list, so start from an empty one.
+        send(writer, "MONITOR C")?;
     }
     let was_ready = reg.is_ready();
     match reg.on_message(msg) {
@@ -208,13 +243,6 @@ async fn on_message<S: Source>(
             }
             if let Some(diagnostic) = step.diagnostic {
                 info!("{diagnostic}");
-            }
-            if step.became_ready && !reg.negotiated().account_tag {
-                error!(
-                    "the IRC server {} did not grant account-tag, so nobody can be identified \
-                     and nobody will be answered",
-                    settings.server
-                );
             }
         }
         // The server ended this attempt (a refused nick, rejected SASL). The
@@ -227,24 +255,89 @@ async fn on_message<S: Source>(
     }
     match msg.command.as_str() {
         "PRIVMSG" => on_query(msg, reg, live, writer, settings, source, now_ms).await,
-        // RPL_MONOFFLINE: a monitored nick is no longer in use.
-        "731" => {
+        // The server renamed someone. When it is us, queries now come to
+        // the new nick.
+        "NICK" => {
             let cm = reg.isupport().casemapping;
-            let gone = |nick: &str| {
-                msg.params.last().is_some_and(|targets| {
-                    targets.split(',').any(|t| {
-                        fold_nick(t.split('!').next().unwrap_or(t), cm) == fold_nick(nick, cm)
-                    })
-                })
-            };
-            if live.operator_nick.as_deref().is_some_and(gone) {
-                info!("the operator's nick went offline; unprompted updates stop until they speak");
-                live.operator_nick = None;
+            let who = msg
+                .prefix
+                .as_deref()
+                .map(|p| p.split('!').next().unwrap_or(p));
+            if let (Some(who), Some(new)) = (who, msg.params.first()) {
+                if fold_nick(who, cm) == fold_nick(&live.self_nick, cm) {
+                    warn!("the server changed this client's nick from {who} to {new}");
+                    live.self_nick.clone_from(new);
+                }
+            }
+            Ok(())
+        }
+        // RPL_MONONLINE: the server is watching these nicks and they are in
+        // use. Only now is the nick the operator spoke from sent anything
+        // unprompted.
+        "730" => {
+            if live
+                .pending_nick
+                .as_deref()
+                .is_some_and(|n| names(msg, n, 1, reg))
+            {
+                live.operator_nick = live.pending_nick.take();
+            }
+            Ok(())
+        }
+        // RPL_MONOFFLINE: a monitored nick is no longer in use. Whoever uses
+        // it next is not known to be the operator, so it is taken off the
+        // list too: a later 730 for it must not start delivery again.
+        "731" => {
+            let mut gone = Vec::new();
+            for slot in [&mut live.operator_nick, &mut live.pending_nick] {
+                if slot.as_deref().is_some_and(|n| names(msg, n, 1, reg)) {
+                    gone.extend(slot.take());
+                }
+            }
+            for nick in gone {
+                info!(
+                    "the operator's nick {nick} went offline; unprompted updates stop until \
+                     they speak"
+                );
+                send(writer, &format!("MONITOR - {nick}"))?;
+            }
+            Ok(())
+        }
+        // ERR_MONLISTFULL: the server refused the entry, so it is not
+        // watching the nick and nothing may be sent to it unprompted.
+        "734" => {
+            if live
+                .pending_nick
+                .as_deref()
+                .is_some_and(|n| names(msg, n, 2, reg))
+            {
+                error!(
+                    "the IRC server {} refused to MONITOR the operator's nick (its monitor list \
+                     is full: {}); queries are still answered, but nothing is sent unprompted \
+                     until the operator speaks again",
+                    settings.server,
+                    msg.params
+                        .get(1)
+                        .map(String::as_str)
+                        .unwrap_or("no limit given")
+                );
+                live.pending_nick = None;
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// Whether parameter `at` of a MONITOR numeric, a comma-separated list of
+/// nicks or `nick!user@host` masks, names `nick`.
+fn names(msg: &IrcMessage, nick: &str, at: usize, reg: &Registration<SystemClock>) -> bool {
+    let cm = reg.isupport().casemapping;
+    msg.params.get(at).is_some_and(|targets| {
+        targets
+            .split(',')
+            .any(|t| fold_nick(t.split('!').next().unwrap_or(t), cm) == fold_nick(nick, cm))
+    })
 }
 
 /// Whether an ISUPPORT parameter is `name` or `name=value`.
@@ -294,26 +387,29 @@ async fn on_query<S: Source>(
                 account = account.unwrap_or("(none)"),
                 "a query from someone who is not the operator was refused"
             );
-            let why = if reg.negotiated().account_tag {
-                "I answer only my operator, by account."
-            } else {
-                "I cannot tell who anyone is: this server did not grant account-tag, so I \
-                 answer nobody."
-            };
-            say(writer, Voice::Notice, sender, why)?;
+            say(
+                writer,
+                Voice::Notice,
+                sender,
+                "I answer only my operator, by account.",
+            )?;
         }
         return Ok(());
     }
 
-    let same_nick = live
-        .operator_nick
-        .as_deref()
-        .is_some_and(|n| fold_nick(n, cm) == fold_nick(sender, cm));
-    if !same_nick {
-        live.operator_nick = Some(sender.to_string());
-        if live.monitor {
-            send(writer, &format!("MONITOR + {sender}"))?;
+    // The operator spoke from a nick the server is not yet watching for us:
+    // watch it, and only it. Delivery there starts when the server confirms.
+    let watched = [&live.operator_nick, &live.pending_nick]
+        .into_iter()
+        .flatten()
+        .any(|n| fold_nick(n, cm) == fold_nick(sender, cm));
+    if live.monitor && !watched {
+        let old = [live.operator_nick.take(), live.pending_nick.take()];
+        for nick in old.into_iter().flatten() {
+            send(writer, &format!("MONITOR - {nick}"))?;
         }
+        live.pending_nick = Some(sender.to_string());
+        send(writer, &format!("MONITOR + {sender}"))?;
     }
 
     let lowered = body.to_lowercase();
@@ -411,7 +507,7 @@ where
                 () = &mut wait => break,
                 change = changes.next() => {
                     let change = change.ok_or_else(|| anyhow!("the registry watch ended"))??;
-                    let _ = tracker.on_change(&change, wall_ms());
+                    tracker.on_change(&change, wall_ms());
                 }
             }
         }
@@ -475,6 +571,9 @@ mod tests {
             self.send(":srv 001 mu :welcome").await;
             self.send(&format!(":srv 005 mu {isupport} :are supported"))
                 .await;
+            if isupport.contains("MONITOR") {
+                assert_eq!(self.next().await, "MONITOR C");
+            }
             self.quiet("registered").await;
         }
     }
@@ -622,18 +721,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_account_tag_nobody_is_answered() {
+    async fn a_server_without_account_tag_is_refused_not_served() {
         let source = Fixed::of(vec![entry("a", "idle")]);
+        let settings = settings();
+        let (conn, mut server) = connection();
+        let mut changes = unbounded();
+        let mut tracker = Tracker::default();
+        let client = serve_connection(
+            conn,
+            &settings,
+            &source,
+            &mut changes.1,
+            &mut tracker,
+            &|| 0,
+        );
+        let (ended, ()) = tokio::join!(client, async {
+            assert!(server.next().await.starts_with("CAP LS"));
+            server.next().await;
+            server.next().await;
+            server.send(":srv CAP * LS :message-tags").await;
+            let req = server.next().await;
+            let asked = req.strip_prefix("CAP REQ :").expect("a CAP REQ");
+            server.send(&format!(":srv CAP * ACK :{asked}")).await;
+            assert_eq!(server.next().await, "CAP END");
+            server.send(":srv 001 mu :welcome").await;
+        });
+        let e = ended.expect_err("not a connection to retry");
+        assert!(
+            matches!(
+                e.downcast_ref::<Unusable>(),
+                Some(Unusable::NoAccountTag { server }) if server == "irc.test:6667"
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("enable account-tag"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_query_reaches_the_client_under_the_nick_the_server_gave_it() {
+        let source = Fixed::of(vec![]);
         with_client(&source, &mut unbounded(), async |s, _| {
-            s.register("", ISUPPORT).await;
-            // The tag is there, but the server never agreed to vouch for it.
-            s.send(&format!("{FROM_TC} :list")).await;
-            let refusal = s.next().await;
-            assert!(
-                refusal.starts_with("NOTICE tc :I cannot tell who anyone is"),
-                "{refusal}"
-            );
-            s.quiet("nobody").await;
+            s.register(CAPS, "CASEMAPPING=ascii").await;
+            // Somebody else's rename is not ours.
+            s.send(":tc!u@h NICK tc_").await;
+            s.send("@account=tc :tc!u@h PRIVMSG mu2 :list").await;
+            s.quiet("not-us-yet").await;
+            // Services rename us: the old nick is no longer ours.
+            s.send(":MU!u@h NICK mu2").await;
+            s.send("@account=tc :tc!u@h PRIVMSG mu2 :list").await;
+            assert_eq!(s.next().await, "PRIVMSG tc :no live sessions");
+            s.send("@account=tc :tc!u@h PRIVMSG mu :list").await;
+            s.quiet("the-old-nick-is-not-us").await;
         })
         .await;
     }
@@ -655,6 +793,13 @@ mod tests {
             assert_eq!(s.next().await, "MONITOR + tc");
             s.next().await;
             s.next().await;
+            // Asked for is not watched: nothing until the server confirms.
+            changes
+                .unbounded_send(put(entry("unconfirmed", "asking")))
+                .unwrap();
+            s.quiet("monitor-not-confirmed").await;
+            s.send(":srv 730 mu :other!u@h,TC!u@h").await;
+            s.quiet("confirmed").await;
             changes.unbounded_send(put(entry("n", "asking"))).unwrap();
             let line = s.next().await;
             assert!(
@@ -673,18 +818,51 @@ mod tests {
                 .unwrap();
             assert!(s.next().await.starts_with("PRIVMSG tc :ended: "));
             s.send(":srv 731 mu :TC!u@h").await;
-            s.quiet("offline-seen").await;
+            // It comes off the list, so its next user is never told anything.
+            assert_eq!(s.next().await, "MONITOR - tc");
             changes
                 .unbounded_send(Ok(SessionChange::Gone("d1.n".into())))
                 .unwrap();
+            s.send(":srv 730 mu :tc!someone@else").await;
+            changes.unbounded_send(put(entry("y", "idle"))).unwrap();
             s.quiet("nothing-to-a-nick-that-left").await;
 
             // Speaking again, from a new nick, re-arms it there.
             s.send("@account=tc :tc2!u@h PRIVMSG mu :what").await;
             assert_eq!(s.next().await, "MONITOR + tc2");
             s.next().await;
+            s.send(":srv 730 mu :tc2!u@h").await;
+            s.quiet("confirmed-again").await;
             changes.unbounded_send(put(entry("z", "idle"))).unwrap();
             assert!(s.next().await.starts_with("PRIVMSG tc2 :new: idle "));
+
+            // A third nick: the second leaves the list, so it holds one.
+            s.send("@account=tc :tc3!u@h PRIVMSG mu :what").await;
+            assert_eq!(s.next().await, "MONITOR - tc2");
+            assert_eq!(s.next().await, "MONITOR + tc3");
+            s.next().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_monitor_entry_sends_nothing_unprompted() {
+        let source = Fixed::of(vec![]);
+        with_client(&source, &mut unbounded(), async |s, changes| {
+            s.register(CAPS, ISUPPORT).await;
+            s.send(&format!("{FROM_TC} :what")).await;
+            assert_eq!(s.next().await, "MONITOR + tc");
+            s.next().await;
+            s.send(":srv 734 mu 100 tc :Monitor list is full").await;
+            changes.unbounded_send(put(entry("n", "asking"))).unwrap();
+            // A late "online" for a nick we are not waiting on arms nothing.
+            s.send(":srv 730 mu :tc!u@h").await;
+            changes.unbounded_send(put(entry("m", "asking"))).unwrap();
+            s.quiet("refused-entry").await;
+            // Queries are still answered, and speaking tries again.
+            s.send(&format!("{FROM_TC} :list")).await;
+            assert_eq!(s.next().await, "MONITOR + tc");
+            assert_eq!(s.next().await, "PRIVMSG tc :no live sessions");
         })
         .await;
     }

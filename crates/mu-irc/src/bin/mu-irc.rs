@@ -123,7 +123,13 @@ fn main() -> ExitCode {
         Err(e) => {
             error!("{e}");
             eprintln!("mu-irc: {e}");
-            ExitCode::FAILURE
+            // A server this client cannot work on is not a crash: a
+            // supervisor restarting it would get the same answer.
+            if e.downcast_ref::<client::Unusable>().is_some() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

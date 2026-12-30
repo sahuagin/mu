@@ -1,0 +1,31 @@
+[package]
+name = "mu-irc"
+description = "The operator's IRC client for mu sessions (spec mu-051 §13): a status view of live sessions, read from the fleet registry on NATS."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "mu_irc"
+path = "src/lib.rs"
+
+[dependencies]
+# Registration, the TLS line transport and framing. This client is the second
+# program built on it; mu-irc-gateway (the mesh-DM bridge) is the first.
+mu-irc-core = { workspace = true }
+thiserror = { workspace = true }
+# RegistryReader and the live-sessions selection rule: the same data and the
+# same list `mu live-sessions` prints. Moves to mu-client when that crate
+# exists (spec §13).
+mu-coding = { path = "../mu-coding" }
+# SessionStatusSummary, and the layered operator config ([irc] is kept there
+# for this binary; [mesh] gives the NATS address).
+mu-core = { path = "../mu-core" }
+serde = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

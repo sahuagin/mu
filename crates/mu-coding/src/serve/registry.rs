@@ -655,6 +655,15 @@ pub fn entry_key(s: &SessionEntry) -> String {
     session_key(&s.info.daemon_id, &s.info.session_id)
 }
 
+/// The registry key of a worker's parent session; `None` for a session that
+/// is not a worker. The parent need not be live.
+pub fn parent_key(s: &SessionEntry) -> Option<String> {
+    s.info
+        .parent_session_id
+        .as_ref()
+        .map(|p| session_key(&s.info.daemon_id, p))
+}
+
 /// One-shot `mu ask` sessions: short-lived, and hidden from a person's list
 /// unless they ask for everything.
 pub fn is_one_shot(s: &SessionEntry) -> bool {
@@ -706,19 +715,13 @@ pub fn live_view(reg: &Registry, all: bool) -> LiveView<'_> {
     let many_hosts = hosts.values().collect::<HashSet<_>>().len() > 1;
     let live: HashSet<String> = reg.sessions.iter().map(entry_key).collect();
     // A worker folds into its parent when the parent is listed too.
-    let parent_key = |s: &SessionEntry| {
-        s.info
-            .parent_session_id
-            .as_ref()
-            .map(|p| session_key(&s.info.daemon_id, p))
-            .filter(|k| live.contains(k))
-    };
+    let live_parent = |s: &SessionEntry| parent_key(s).filter(|k| live.contains(k));
     let mut workers: HashMap<String, usize> = HashMap::new();
     let mut hidden_one_shots = 0usize;
     let mut shown: Vec<&SessionEntry> = Vec::new();
     for s in &reg.sessions {
         if !all {
-            if let Some(p) = parent_key(s) {
+            if let Some(p) = live_parent(s) {
                 *workers.entry(p).or_default() += 1;
                 continue;
             }

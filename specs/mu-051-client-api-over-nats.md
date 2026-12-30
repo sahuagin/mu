@@ -454,10 +454,12 @@ daemon. Spawning a private daemon remains a convenience for `mu ask` and tests.
     A server that does not grant `account-tag` leaves nobody answerable, so
     `mu-irc` exits (status 3) naming the capability, and does not stay connected.
   - Unprompted lines go to the nick the operator last spoke from on this
-    connection, and only while the server is watching that nick for it:
-    from the server's confirmation of the `MONITOR` entry (730) until it says
-    the nick went offline or was renamed (731), after which updates stop until
-    the operator speaks again. The monitor list holds that one nick only, and
+    connection, and only while the server is watching that nick for it and
+    has said the operator holds it: once the server confirms the `MONITOR`
+    entry (730), `mu-irc` asks `WHOIS` and starts only if that names the
+    operator's account (330). When the server says the nick went offline or
+    was renamed (731), updates stop until the operator speaks again. Not
+    covered: the holder logging out of the account while keeping the nick. The monitor list holds that one nick only, and
     an entry the server refuses (734) is logged and gets nothing unprompted; a
     server without `MONITOR` gets none. So after `mu-irc`
     reconnects, the operator hears nothing unprompted until they say something

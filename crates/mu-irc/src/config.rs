@@ -37,6 +37,8 @@ pub struct Settings {
     pub operator: String,
     /// SASL PLAIN credentials, when configured.
     pub sasl: Option<SaslCreds>,
+    /// How long connecting may take, and then again how long registration
+    /// may take once connected.
     pub connect_timeout: Duration,
     pub reconnect: Duration,
 }

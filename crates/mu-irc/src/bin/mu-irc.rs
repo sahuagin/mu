@@ -60,8 +60,13 @@ fn load(cli: &Cli) -> Result<(Settings, String, Duration), Vec<String>> {
         .nats_url
         .clone()
         .unwrap_or_else(|| config.mesh.nats_url.clone());
-    // The deadline the registry's writer uses; 0 is refused there.
-    let call_timeout = Duration::from_secs(config.mesh.registry_call_timeout_secs.max(1));
+    // The deadline the registry's writer uses, refused at 0 as it is there.
+    if config.mesh.registry_call_timeout_secs == 0 {
+        return Err(vec![
+            "[mesh].registry_call_timeout_secs must be at least 1 (default 5)".to_string(),
+        ]);
+    }
+    let call_timeout = Duration::from_secs(config.mesh.registry_call_timeout_secs);
     Ok((settings, nats_url, call_timeout))
 }
 

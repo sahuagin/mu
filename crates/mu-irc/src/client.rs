@@ -12,12 +12,20 @@
 //!
 //! **Who is told unprompted.** Changes go to the nick the operator last spoke
 //! from on this connection, and only while the server is watching that nick
-//! for us: delivery starts when the server confirms the `MONITOR` entry
-//! (730), and stops when it says the nick went offline or was renamed (731),
-//! since somebody else could take it, until the operator speaks again. Only
-//! that one nick is ever on the monitor list; an entry the server refuses
-//! (734) is logged and nothing is sent unprompted. A server without `MONITOR`
-//! gets no unprompted lines at all, and `help` says so.
+//! for us and has said its holder is the operator. A nick in use proves
+//! nothing about who uses it, so once the server confirms the `MONITOR` entry
+//! (730) the client asks `WHOIS`, and delivery starts only if that names the
+//! operator's account (330). The entry was in place before the WHOIS was
+//! asked, so a change of holder after it is reported (731), and that stops
+//! delivery until the operator speaks again. Only that one nick is ever on
+//! the monitor list; an entry the server refuses (734) is logged and nothing
+//! is sent unprompted. A server without `MONITOR` gets no unprompted lines at
+//! all, and `help` says so. Not covered: the holder logging out of the
+//! account while keeping the nick.
+//!
+//! **A server that goes quiet during registration** is given
+//! `[irc] connect_timeout_secs` to finish it; then the attempt ends and the
+//! next one starts.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -47,7 +55,7 @@ const MAX_REFUSALS: usize = 64;
 #[derive(Debug, thiserror::Error)]
 pub enum Unusable {
     #[error(
-        "the IRC server {server} did not grant the account-tag capability, so no sender can be \
+        "the IRC server {server} does not provide the account-tag capability, so no sender can be \
          identified and nobody would be answered; enable account-tag on the server (it is part \
          of IRCv3 and on by default in Ergo) or point [irc] server at one that has it"
     )]
@@ -75,8 +83,12 @@ struct Live {
     /// the nick went away.
     operator_nick: Option<String>,
     /// The nick the operator last spoke from, while the server has not yet
-    /// answered our MONITOR for it. Nothing is sent to it unprompted.
+    /// said both that it watches it and that its holder is the operator.
+    /// Nothing is sent to it unprompted.
     pending_nick: Option<String>,
+    /// The server confirmed the watch on `pending_nick` and was asked who
+    /// holds it.
+    pending_whois: bool,
     /// The server advertises MONITOR.
     monitor: bool,
     /// Strangers already told they are not answered.
@@ -151,6 +163,7 @@ where
         self_nick: settings.nick.clone(),
         operator_nick: None,
         pending_nick: None,
+        pending_whois: false,
         monitor: false,
         refused: HashSet::new(),
     };
@@ -159,8 +172,18 @@ where
             return Ok(why);
         }
     }
+    let deadline = tokio::time::sleep(settings.connect_timeout);
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
+            // A server that accepted the connection and then never finished
+            // registration would otherwise hold this client forever.
+            () = &mut deadline, if !reg.is_ready() => {
+                return Ok(format!(
+                    "registration did not complete within {}s ([irc] connect_timeout_secs)",
+                    settings.connect_timeout.as_secs()
+                ));
+            }
             from = inbound.recv() => {
                 let line = match from {
                     Some(FromServer::Line(line)) => line,
@@ -175,8 +198,8 @@ where
                 if let Err(why) = handled {
                     return Ok(why);
                 }
-                // Capabilities are fixed at registration: a connection that
-                // came up without account-tag can never answer anyone.
+                // Without account-tag nobody can be answered, whether the
+                // server never granted it or withdrew it (CAP DEL) later.
                 if reg.is_ready() && !reg.negotiated().account_tag {
                     return Err(Unusable::NoAccountTag {
                         server: settings.server.clone(),
@@ -275,12 +298,45 @@ async fn on_message<S: Source>(
         // use. Only now is the nick the operator spoke from sent anything
         // unprompted.
         "730" => {
-            if live
-                .pending_nick
-                .as_deref()
-                .is_some_and(|n| names(msg, n, 1, reg))
-            {
+            if let Some(nick) = live.pending_nick.as_deref() {
+                if !live.pending_whois && names(msg, nick, 1, reg) {
+                    send(writer, &format!("WHOIS {nick}"))?;
+                    live.pending_whois = true;
+                }
+            }
+            Ok(())
+        }
+        // RPL_WHOISACCOUNT: who holds the watched nick. The watch was in
+        // place before this was asked, so a later change of holder is a 731.
+        "330" => {
+            let cm = reg.isupport().casemapping;
+            let ours = live.pending_whois
+                && live
+                    .pending_nick
+                    .as_deref()
+                    .is_some_and(|n| names(msg, n, 1, reg));
+            let operator = msg
+                .params
+                .get(2)
+                .is_some_and(|a| fold_nick(a, cm) == fold_nick(&settings.operator, cm));
+            if ours && operator {
                 live.operator_nick = live.pending_nick.take();
+                live.pending_whois = false;
+            }
+            Ok(())
+        }
+        // RPL_ENDOFWHOIS with the nick still pending: its holder is on
+        // another account or none, so it is not the operator any more.
+        "318" => {
+            if live.pending_whois {
+                if let Some(nick) = live.pending_nick.take_if(|n| names(msg, n, 1, reg)) {
+                    live.pending_whois = false;
+                    warn!(
+                        "the nick {nick} the operator spoke from is now held by someone not on \
+                         the operator's account; nothing is sent to it unprompted"
+                    );
+                    send(writer, &format!("MONITOR - {nick}"))?;
+                }
             }
             Ok(())
         }
@@ -293,6 +349,9 @@ async fn on_message<S: Source>(
                 if slot.as_deref().is_some_and(|n| names(msg, n, 1, reg)) {
                     gone.extend(slot.take());
                 }
+            }
+            if live.pending_nick.is_none() {
+                live.pending_whois = false;
             }
             for nick in gone {
                 info!(
@@ -322,6 +381,7 @@ async fn on_message<S: Source>(
                         .unwrap_or("no limit given")
                 );
                 live.pending_nick = None;
+                live.pending_whois = false;
             }
             Ok(())
         }
@@ -409,6 +469,7 @@ async fn on_query<S: Source>(
             send(writer, &format!("MONITOR - {nick}"))?;
         }
         live.pending_nick = Some(sender.to_string());
+        live.pending_whois = false;
         send(writer, &format!("MONITOR + {sender}"))?;
     }
 
@@ -799,6 +860,14 @@ mod tests {
                 .unwrap();
             s.quiet("monitor-not-confirmed").await;
             s.send(":srv 730 mu :other!u@h,TC!u@h").await;
+            // In use is not the same as the operator's: ask who holds it.
+            assert_eq!(s.next().await, "WHOIS tc");
+            changes
+                .unbounded_send(put(entry("unverified", "asking")))
+                .unwrap();
+            s.quiet("holder-not-known").await;
+            s.send(":srv 330 mu tc TC :is logged in as").await;
+            s.send(":srv 318 mu tc :End of /WHOIS list").await;
             s.quiet("confirmed").await;
             changes.unbounded_send(put(entry("n", "asking"))).unwrap();
             let line = s.next().await;
@@ -832,6 +901,8 @@ mod tests {
             assert_eq!(s.next().await, "MONITOR + tc2");
             s.next().await;
             s.send(":srv 730 mu :tc2!u@h").await;
+            assert_eq!(s.next().await, "WHOIS tc2");
+            s.send(":srv 330 mu tc2 tc :is logged in as").await;
             s.quiet("confirmed-again").await;
             changes.unbounded_send(put(entry("z", "idle"))).unwrap();
             assert!(s.next().await.starts_with("PRIVMSG tc2 :new: idle "));
@@ -843,6 +914,68 @@ mod tests {
             s.next().await;
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_nick_taken_over_before_the_watch_began_is_told_nothing() {
+        let source = Fixed::of(vec![]);
+        with_client(&source, &mut unbounded(), async |s, changes| {
+            s.register(CAPS, ISUPPORT).await;
+            s.send(&format!("{FROM_TC} :what")).await;
+            assert_eq!(s.next().await, "MONITOR + tc");
+            s.next().await;
+            // The operator left and someone else took the nick before the
+            // server processed the MONITOR: it is in use, so 730, no 731.
+            s.send(":srv 730 mu :tc!eve@elsewhere").await;
+            assert_eq!(s.next().await, "WHOIS tc");
+            // On another account:
+            s.send(":srv 330 mu tc mallory :is logged in as").await;
+            s.send(":srv 318 mu tc :End of /WHOIS list").await;
+            assert_eq!(s.next().await, "MONITOR - tc");
+            changes.unbounded_send(put(entry("n", "asking"))).unwrap();
+            s.quiet("another-account").await;
+
+            // On no account at all: no 330, only the end.
+            s.send(&format!("{FROM_TC} :what")).await;
+            assert_eq!(s.next().await, "MONITOR + tc");
+            s.next().await;
+            s.send(":srv 730 mu :tc!eve@elsewhere").await;
+            assert_eq!(s.next().await, "WHOIS tc");
+            s.send(":srv 318 mu tc :End of /WHOIS list").await;
+            assert_eq!(s.next().await, "MONITOR - tc");
+            // A stray account line afterwards arms nothing.
+            s.send(":srv 330 mu tc tc :is logged in as").await;
+            changes.unbounded_send(put(entry("m", "asking"))).unwrap();
+            s.quiet("no-account").await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_finishes_registration_is_given_up_on() {
+        let v: toml::Value = "server = \"irc.test:6667\"\ntls = false\nnick = \"mu\"\n\
+                              operator = \"tc\"\nconnect_timeout_secs = 1\n"
+            .parse()
+            .unwrap();
+        let settings = Settings::from_section(Some(&v)).unwrap();
+        let source = Fixed::of(vec![]);
+        let (conn, _server) = connection();
+        let mut changes = unbounded();
+        let mut tracker = Tracker::default();
+        let why = serve_connection(
+            conn,
+            &settings,
+            &source,
+            &mut changes.1,
+            &mut tracker,
+            &|| 0,
+        )
+        .await
+        .expect("an attempt to retry, not a fault");
+        assert!(
+            why.contains("registration did not complete") && why.contains("connect_timeout_secs"),
+            "{why}"
+        );
     }
 
     #[tokio::test]

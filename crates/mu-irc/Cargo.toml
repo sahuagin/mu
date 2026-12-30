@@ -24,6 +24,10 @@ mu-coding = { path = "../mu-coding" }
 # SessionStatusSummary, and the layered operator config ([irc] is kept there
 # for this binary; [mesh] gives the NATS address).
 mu-core = { path = "../mu-core" }
+tokio = { workspace = true }
+futures = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 

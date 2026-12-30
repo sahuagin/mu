@@ -2168,13 +2168,17 @@ dependencies = [
 name = "mu-irc"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
+ "futures",
  "mu-coding",
  "mu-core",
  "mu-irc-core",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

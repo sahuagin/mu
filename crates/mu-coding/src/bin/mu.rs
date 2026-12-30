@@ -1266,7 +1266,9 @@ async fn run_live_sessions<W: std::io::Write>(
     nats_url: Option<String>,
 ) -> Result<()> {
     use futures::StreamExt as _;
-    use mu_coding::serve::registry::{entry_key, RegistryReader, SessionChange, SessionEntry};
+    use mu_coding::serve::registry::{
+        entry_key, is_one_shot, live_view, RegistryReader, SessionChange, SessionEntry,
+    };
 
     let mesh = mu_core::config::Config::load_default().mesh;
     let url = nats_url.unwrap_or(mesh.nats_url);
@@ -1279,63 +1281,23 @@ async fn run_live_sessions<W: std::io::Write>(
         writeln!(out, "(unreadable entry {u})")?;
     }
 
-    let hosts: std::collections::HashMap<&str, &str> = reg
-        .daemons
-        .iter()
-        .map(|d| (d.daemon.as_str(), d.host.as_str()))
-        .collect();
-    let many_hosts = hosts
-        .values()
-        .collect::<std::collections::HashSet<_>>()
-        .len()
-        > 1;
-    let live: std::collections::HashSet<String> = reg.sessions.iter().map(entry_key).collect();
-    let is_one_shot = |s: &SessionEntry| s.client.as_deref() == Some("mu ask");
-    // A worker folds into its parent when the parent is listed too.
-    let parent_key = |s: &SessionEntry| {
-        s.info
-            .parent_session_id
-            .as_ref()
-            .map(|p| format!("{}.{p}", s.info.daemon_id))
-            .filter(|k| live.contains(k))
-    };
-    let mut workers: std::collections::HashMap<String, usize> = Default::default();
-    let mut hidden = 0usize;
-    let mut shown: Vec<&SessionEntry> = Vec::new();
-    for s in &reg.sessions {
-        if !all {
-            if let Some(p) = parent_key(s) {
-                *workers.entry(p).or_default() += 1;
-                continue;
-            }
-            if is_one_shot(s) {
-                hidden += 1;
-                continue;
-            }
-        }
-        shown.push(s);
-    }
-    shown.sort_by_key(|s| {
-        (
-            live_status_rank(s.info.status),
-            std::cmp::Reverse(s.info.last_activity_unix_ms),
-        )
-    });
-    if shown.is_empty() {
+    let view = live_view(&reg, all);
+    if view.listed.is_empty() {
         writeln!(out, "no live sessions")?;
     }
     let now = live_now_ms();
-    for s in &shown {
-        let host = many_hosts
-            .then(|| hosts.get(s.info.daemon_id.as_str()).copied())
-            .flatten();
-        let n = workers.get(&entry_key(s)).copied().unwrap_or(0);
-        writeln!(out, "{}", live_session_line(s, host, n, now))?;
-    }
-    if hidden > 0 {
+    for l in &view.listed {
         writeln!(
             out,
-            "({hidden} one-shot `mu ask` sessions hidden; --all shows them)"
+            "{}",
+            live_session_line(l.entry, l.host, l.workers, now)
+        )?;
+    }
+    if view.hidden_one_shots > 0 {
+        writeln!(
+            out,
+            "({} one-shot `mu ask` sessions hidden; --all shows them)",
+            view.hidden_one_shots
         )?;
     }
     if !watch {
@@ -1379,17 +1341,6 @@ async fn run_live_sessions<W: std::io::Write>(
         out.flush()?;
     }
     Ok(())
-}
-
-/// What needs the operator first, then work in progress, then the rest.
-fn live_status_rank(s: mu_core::protocol::SessionStatusSummary) -> u8 {
-    use mu_core::protocol::SessionStatusSummary as S;
-    match s {
-        S::AwaitingInputRequired => 0,
-        S::Asking | S::Streaming | S::ToolExecuting => 1,
-        S::Errored => 2,
-        S::Done | S::Idle => 3,
-    }
 }
 
 fn live_now_ms() -> u64 {

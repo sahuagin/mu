@@ -655,6 +655,102 @@ pub fn entry_key(s: &SessionEntry) -> String {
     session_key(&s.info.daemon_id, &s.info.session_id)
 }
 
+/// One-shot `mu ask` sessions: short-lived, and hidden from a person's list
+/// unless they ask for everything.
+pub fn is_one_shot(s: &SessionEntry) -> bool {
+    s.client.as_deref() == Some("mu ask")
+}
+
+/// What needs the operator first, then work in progress, then the rest.
+pub fn status_rank(s: mu_core::protocol::SessionStatusSummary) -> u8 {
+    use mu_core::protocol::SessionStatusSummary as S;
+    match s {
+        S::AwaitingInputRequired => 0,
+        S::Asking | S::Streaming | S::ToolExecuting => 1,
+        S::Errored => 2,
+        S::Done | S::Idle => 3,
+    }
+}
+
+/// One session as a person's list shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct Listed<'a> {
+    pub entry: &'a SessionEntry,
+    /// The host its daemon runs on, when the fleet spans more than one host
+    /// (with one host it says nothing, so it is left out).
+    pub host: Option<&'a str>,
+    /// Workers folded into this session.
+    pub workers: usize,
+}
+
+/// The sessions a person is shown, in the order they are shown: the rule
+/// `mu live-sessions` and the IRC status view share.
+#[derive(Debug, Clone, Default)]
+pub struct LiveView<'a> {
+    pub listed: Vec<Listed<'a>>,
+    /// One-shot sessions left out.
+    pub hidden_one_shots: usize,
+}
+
+/// Select and order `reg`'s sessions for a person. Unless `all`: a worker
+/// whose parent is live folds into the parent as a count, and one-shot
+/// sessions are counted, not listed. Order is [`status_rank`], then most
+/// recently active first.
+pub fn live_view(reg: &Registry, all: bool) -> LiveView<'_> {
+    use std::collections::{HashMap, HashSet};
+    let hosts: HashMap<&str, &str> = reg
+        .daemons
+        .iter()
+        .map(|d| (d.daemon.as_str(), d.host.as_str()))
+        .collect();
+    let many_hosts = hosts.values().collect::<HashSet<_>>().len() > 1;
+    let live: HashSet<String> = reg.sessions.iter().map(entry_key).collect();
+    // A worker folds into its parent when the parent is listed too.
+    let parent_key = |s: &SessionEntry| {
+        s.info
+            .parent_session_id
+            .as_ref()
+            .map(|p| session_key(&s.info.daemon_id, p))
+            .filter(|k| live.contains(k))
+    };
+    let mut workers: HashMap<String, usize> = HashMap::new();
+    let mut hidden_one_shots = 0usize;
+    let mut shown: Vec<&SessionEntry> = Vec::new();
+    for s in &reg.sessions {
+        if !all {
+            if let Some(p) = parent_key(s) {
+                *workers.entry(p).or_default() += 1;
+                continue;
+            }
+            if is_one_shot(s) {
+                hidden_one_shots += 1;
+                continue;
+            }
+        }
+        shown.push(s);
+    }
+    shown.sort_by_key(|s| {
+        (
+            status_rank(s.info.status),
+            std::cmp::Reverse(s.info.last_activity_unix_ms),
+        )
+    });
+    let listed = shown
+        .into_iter()
+        .map(|entry| Listed {
+            entry,
+            host: many_hosts
+                .then(|| hosts.get(entry.info.daemon_id.as_str()).copied())
+                .flatten(),
+            workers: workers.get(&entry_key(entry)).copied().unwrap_or(0),
+        })
+        .collect();
+    LiveView {
+        listed,
+        hidden_one_shots,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1102,5 +1198,101 @@ pub(crate) mod tests {
             "remedy named: {msg} (raw: {err})"
         );
         let _ = srv.kill();
+    }
+
+    /// A registry entry as the bucket holds it, built the way a reader gets
+    /// one: from its JSON.
+    pub(crate) fn entry(
+        daemon: &str,
+        session: &str,
+        status: &str,
+        last_activity: u64,
+        parent: Option<&str>,
+        client: Option<&str>,
+    ) -> SessionEntry {
+        let mut v = serde_json::json!({
+            "session_id": session, "daemon_id": daemon, "is_remote": false,
+            "provider_kind": "p", "model": "m", "status": status,
+            "started_at_unix_ms": 0, "last_activity_unix_ms": last_activity,
+            "ask_count": 0, "tool_call_count": 0,
+        });
+        if let Some(p) = parent {
+            v["parent_session_id"] = p.into();
+        }
+        if let Some(c) = client {
+            v["client"] = c.into();
+        }
+        serde_json::from_value(v).expect("a SessionEntry")
+    }
+
+    fn daemon(id: &str, host: &str) -> DaemonEntry {
+        DaemonEntry {
+            daemon: id.into(),
+            host: host.into(),
+            pid: 1,
+            version: "v".into(),
+            started_ms: 0,
+            heartbeat_ms: 0,
+        }
+    }
+
+    #[test]
+    fn live_view_orders_folds_workers_and_hides_one_shots() {
+        let reg = Registry {
+            daemons: vec![daemon("d1", "alpha")],
+            sessions: vec![
+                entry("d1", "idle", "idle", 50, None, Some("mu-solo")),
+                entry("d1", "old-work", "streaming", 10, None, Some("mu-solo")),
+                entry(
+                    "d1",
+                    "new-work",
+                    "tool_executing",
+                    20,
+                    None,
+                    Some("mu-solo"),
+                ),
+                entry("d1", "waits", "awaiting_input_required", 1, None, None),
+                entry("d1", "w1", "asking", 99, Some("new-work"), None),
+                entry("d1", "w2", "asking", 99, Some("new-work"), None),
+                entry("d1", "orphan", "asking", 5, Some("gone-parent"), None),
+                entry("d1", "ask", "asking", 99, None, Some("mu ask")),
+            ],
+            unreadable: vec![],
+        };
+        let view = live_view(&reg, false);
+        let ids: Vec<&str> = view
+            .listed
+            .iter()
+            .map(|l| l.entry.info.session_id.as_str())
+            .collect();
+        // Waiting first, then working (most recent first; a worker whose
+        // parent is not live is listed itself), then idle.
+        assert_eq!(ids, ["waits", "new-work", "old-work", "orphan", "idle"]);
+        assert_eq!(view.listed[1].workers, 2);
+        assert_eq!(view.listed[0].workers, 0);
+        assert_eq!(view.hidden_one_shots, 1);
+        assert!(view.listed.iter().all(|l| l.host.is_none()), "one host");
+
+        let everything = live_view(&reg, true);
+        assert_eq!(everything.listed.len(), 8);
+        assert_eq!(everything.hidden_one_shots, 0);
+        assert!(everything.listed.iter().all(|l| l.workers == 0));
+    }
+
+    #[test]
+    fn live_view_names_the_host_only_when_there_are_several() {
+        let reg = Registry {
+            daemons: vec![daemon("d1", "alpha"), daemon("d2", "beta")],
+            sessions: vec![
+                entry("d1", "a", "idle", 2, None, None),
+                entry("d2", "b", "idle", 1, None, None),
+                entry("d3", "c", "idle", 0, None, None),
+            ],
+            unreadable: vec![],
+        };
+        let view = live_view(&reg, false);
+        let hosts: Vec<Option<&str>> = view.listed.iter().map(|l| l.host).collect();
+        // d3 has no daemon entry (aged out, or not yet written): no host.
+        assert_eq!(hosts, [Some("alpha"), Some("beta"), None]);
     }
 }

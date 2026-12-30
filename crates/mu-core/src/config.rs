@@ -91,6 +91,13 @@ pub struct Config {
     /// providers). Accepted-and-ignored here as opaque passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<toml::Value>,
+    /// `[irc]` — NOT consumed by mu-core; owned by the `mu-irc` binary (the
+    /// operator's IRC client, spec mu-051 §13), which reads it strictly. It
+    /// lives in this file so the IRC server's address sits beside the other
+    /// service addresses. Tolerated as opaque passthrough for the same reason
+    /// as `dialogue`: an unknown section drops the ENTIRE config to defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irc: Option<toml::Value>,
     /// `[spend]` — the standing spend ceiling (mu-048; off by default).
     /// See [`crate::spend::SpendConfig`].
     pub spend: crate::spend::SpendConfig,
@@ -2157,6 +2164,25 @@ max_guard_refusals = 7
         assert_eq!(c.session.default_max_turns, Some(7));
         // The unowned [dialogue] section was retained as opaque passthrough.
         assert!(c.dialogue.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_tolerates_irc_section_owned_by_mu_irc() {
+        // Same contract as [dialogue]: the section belongs to another binary
+        // (mu-irc), and its presence must not cost the daemon its config.
+        let dir = std::env::temp_dir().join(format!("mu-irc-tol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[irc]\nserver = \"irc.example:6697\"\nnick = \"mu\"\n\n[session]\ndefault_max_turns = 7\n",
+        )
+        .unwrap();
+        let c = Config::load(&[&path]);
+        assert_eq!(c.session.default_max_turns, Some(7));
+        let irc = c.irc.expect("[irc] is kept for mu-irc to read");
+        assert_eq!(irc.get("nick").and_then(|v| v.as_str()), Some("mu"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

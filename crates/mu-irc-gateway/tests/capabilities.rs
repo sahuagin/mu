@@ -658,8 +658,8 @@ fn mesh_url_credentials_are_redacted_in_debug() {
 
 // ─────────────────────────── Private-CA trust ───────────────────────────────
 
-/// The committed test CA bundle — see `tests/fixtures/make-tls-fixtures.sh`.
-const CA_PEM: &str = include_str!("fixtures/ca.pem");
+/// The committed test CA bundle — see `mu-irc-core`'s `tests/fixtures/make-tls-fixtures.sh`.
+const CA_PEM: &str = include_str!("../../mu-irc-core/tests/fixtures/ca.pem");
 
 /// Build an `[irc]` section with whatever TLS-trust keys are given.
 fn trust_config(name: &str, keys: &str) -> PathBuf {
@@ -1732,18 +1732,18 @@ fn a_prefix_that_only_the_low_slots_fit_is_refused() {
 /// provisioned with (certfp matches a fingerprint, not a chain, so no CA is
 /// involved). Distinct because one fingerprint maps to one account: a pool
 /// sharing a certificate is a misconfiguration, and a test below proves it is
-/// refused. See `tests/fixtures/make-tls-fixtures.sh`.
+/// refused. See `mu-irc-core`'s `tests/fixtures/make-tls-fixtures.sh`.
 const SLOT_PEM: [&str; 2] = [
-    include_str!("fixtures/slot-a.pem"),
-    include_str!("fixtures/slot-b.pem"),
+    include_str!("../../mu-irc-core/tests/fixtures/slot-a.pem"),
+    include_str!("../../mu-irc-core/tests/fixtures/slot-b.pem"),
 ];
 const SLOT_KEY_PEM: [&str; 2] = [
-    include_str!("fixtures/slot-a.key.pem"),
-    include_str!("fixtures/slot-b.key.pem"),
+    include_str!("../../mu-irc-core/tests/fixtures/slot-a.key.pem"),
+    include_str!("../../mu-irc-core/tests/fixtures/slot-b.key.pem"),
 ];
 /// A leaf whose key is not in the fixtures — what a cert/key pair crossed
 /// between two slots looks like.
-const OTHER_CERT_PEM: &str = include_str!("fixtures/ca.pem");
+const OTHER_CERT_PEM: &str = include_str!("../../mu-irc-core/tests/fixtures/ca.pem");
 
 /// A private slot directory for one test, provisioned with `slots` complete
 /// and mutually distinct credentials. At most two, which is all any test here

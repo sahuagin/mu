@@ -22,6 +22,11 @@ name = "mu-irc-gateway"
 path = "src/main.rs"
 
 [dependencies]
+# The IRC plumbing this crate built and now shares with the mu-051 IRC client
+# (spec mu-051 §14). Its modules are re-exported at this crate's root under
+# their old names, so `crate::framing` and `mu_irc_gateway::framing` still
+# resolve.
+mu-irc-core = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
@@ -68,6 +73,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# The bridge's tests script an IRC connection through the transport's scripted
+# writers, which `mu-irc-core` offers only under this feature.
+mu-irc-core = { workspace = true, features = ["test-util"] }
 # The routing ingress test mints a real capability-signed `DmEnvelope` and
 # serializes it, to prove the fail-closed gate accepts a valid one and rejects a
 # tampered or wrongly-signed one — exercising `mesh::verify_and_decode_dm` for

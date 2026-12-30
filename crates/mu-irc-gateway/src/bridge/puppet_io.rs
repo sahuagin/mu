@@ -499,7 +499,10 @@ mod tests {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        let fx = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mu-irc-core/tests/fixtures/"
+        );
         std::fs::copy(format!("{fx}slot-a.pem"), dir.join("cc-1.crt")).unwrap();
         std::fs::copy(format!("{fx}slot-a.key.pem"), dir.join("cc-1.key")).unwrap();
         let mut irc = base();

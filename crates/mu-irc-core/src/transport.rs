@@ -52,7 +52,7 @@ use std::time::Duration;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::CertificateDer;
 
-use crate::config::SlotCredential;
+use crate::credential::SlotCredential;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, OnceCell};
@@ -463,8 +463,8 @@ impl LineWriter {
     ///
     /// There is no connection behind it and so no lifetime to end: the queue is
     /// the whole of it, and dropping this writer has nothing to cancel.
-    #[cfg(test)]
-    pub(crate) fn scripted(capacity: usize) -> (LineWriter, mpsc::Receiver<String>) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn scripted(capacity: usize) -> (LineWriter, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
             LineWriter {
@@ -483,8 +483,8 @@ impl LineWriter {
     /// close against its writer's completion, which the two live tasks
     /// order only by the scheduler. The stop signal goes nowhere; the
     /// returned sender is the completion (`true` = the stop finished).
-    #[cfg(test)]
-    pub(crate) fn scripted_with_stop(
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn scripted_with_stop(
         capacity: usize,
     ) -> (LineWriter, mpsc::Receiver<String>, watch::Sender<bool>) {
         let (tx, rx) = mpsc::channel(capacity);
@@ -695,7 +695,7 @@ impl Lifecycle {
 
 /// Anything the connection can be carried over. The blanket impl means the
 /// plaintext and TLS cases differ only in how the stream is built.
-pub(crate) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Duplex for T {}
 
 /// Connect to `server` (`host[:port]`), optionally over TLS, within `timeout`,
@@ -747,7 +747,7 @@ pub async fn connect_with_trust(
 /// This is how a PUPPET authenticates: it connects as its leased slot account
 /// and the server matches the certificate's fingerprint to that account
 /// (SASL EXTERNAL, certfp). The credential is the one
-/// [`crate::config::PuppetsConfig::slot_credential`] loaded and checked —
+/// [`SlotCredential::from_files`] loaded and checked —
 /// there is no path that presents bytes the loader did not accept. `None` is
 /// exactly [`connect_with_trust`]: the gateway's own connection, which
 /// authenticates with a password over the same TLS, presents nothing.
@@ -862,10 +862,10 @@ pub const SERVER_CLOSED: &str = "server closed";
 
 /// Wire an already-connected duplex stream into a [`Connection`]. Split out so
 /// the framing half is exercised over an in-process socket pair without a
-/// server. Crate-visible so a consumer with connections of its own (the
-/// bridge's puppet executor, above this increment) can be tested over an
-/// in-process duplex pair the way the framing half is here.
-pub(crate) fn spawn_connection(stream: Box<dyn Duplex>) -> Connection {
+/// server. Public so a consumer with connections of its own (`mu-irc-gateway`'s
+/// puppet executor) can be tested over an in-process duplex pair the way the
+/// framing half is here.
+pub fn spawn_connection(stream: Box<dyn Duplex>) -> Connection {
     spawn_connection_with_queue(stream, OUTBOUND_QUEUE)
 }
 
@@ -875,7 +875,7 @@ pub(crate) fn spawn_connection(stream: Box<dyn Duplex>) -> Connection {
 /// its own configuration (the puppet executor above this one does), and a
 /// test that needs `Overflow` (a full queue behind a peer that is not
 /// reading) can reach it with a handful of lines instead of 512.
-pub(crate) fn spawn_connection_with_queue(stream: Box<dyn Duplex>, outbound: usize) -> Connection {
+pub fn spawn_connection_with_queue(stream: Box<dyn Duplex>, outbound: usize) -> Connection {
     let (read_half, mut write_half) = tokio::io::split(stream);
     // One slot PAST the queue depth, reserved immediately for the single
     // `Closed`: data fills the other 512, and the connection can still say it

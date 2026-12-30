@@ -2,8 +2,8 @@
 //! machine, normalized IRC message parsing, and live ISUPPORT tracking.
 //!
 //! This module is **offline**. It never opens a socket. The socket, TLS and
-//! CRLF framing belong to [`crate::transport`] and the read/write event loop to
-//! [`crate::bridge`]; here the adapter is a pure state machine that
+//! CRLF framing belong to the transport and the read/write event loop to the
+//! program that runs it; here the adapter is a pure state machine that
 //! *consumes* parsed inbound [`IrcMessage`]s and *produces* the exact outbound
 //! protocol lines to send, so the whole registration handshake — CAP
 //! negotiation, mandatory SASL (PLAIN or EXTERNAL), optional message-tags/account
@@ -64,10 +64,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
-use crate::config::{validate_nick, IrcConfig, NickFault, SaslMethod};
-use crate::mapping::CaseMapping;
+use crate::casemap::CaseMapping;
+use crate::nick::{validate_nick, NickFault};
+use crate::sasl::{SaslCreds, SaslMethod};
 
-/// The one connection this gateway drives. [`crate::transport::LineWriter`]
+/// What registration needs to know about the connection it runs on. A program's
+/// own configuration type implements this, so the adapter does not depend on
+/// any one program's configuration (`mu-irc-gateway`'s `IrcConfig` is one
+/// implementor).
+pub trait ConnectConfig {
+    /// `host:port` of the IRC server, for diagnostics.
+    fn server(&self) -> &str;
+    /// Whether the connection is over TLS. SASL is refused without it.
+    fn tls(&self) -> bool;
+    /// The nick to register as.
+    fn nick(&self) -> &str;
+    /// The SASL PLAIN credentials [`Registration::start`] authenticates with,
+    /// or `None` when the configuration carries none.
+    fn sasl_plain(&self) -> Option<&SaslCreds>;
+}
+
+/// The one connection a caller drives. The transport's `LineWriter`
 /// implements it over a real TCP/TLS socket; the offline registration returns
 /// the lines a caller would hand to [`Transport::send_line`]. Kept deliberately
 /// tiny — a single connection, write-only from the state machine's side (reads
@@ -493,7 +510,7 @@ pub enum AdapterError {
     /// unauthenticated.
     #[error("SASL is configured but the handshake would complete without authenticating")]
     SaslNotCompleted,
-    /// The configured nick is not a usable IRC nickname. [`IrcConfig`] is a
+    /// The configured nick is not a usable IRC nickname. A configuration is a
     /// public struct, so a caller can hand the adapter a nick the config loader
     /// never vetted; the check is repeated here before a single line is framed.
     #[error("the configured nick cannot be registered: {0}")]
@@ -696,8 +713,15 @@ impl<C: Clock> Registration<C> {
     /// configured without TLS — the one policy that must hold before a single
     /// credential byte is ever framed — or if the configured nick could not be
     /// interpolated safely.
-    pub fn start(config: &IrcConfig, clock: C) -> Result<(Self, Vec<String>), AdapterError> {
-        Self::start_as(config, config.sasl.clone().map(SaslMethod::Plain), clock)
+    pub fn start(
+        config: &impl ConnectConfig,
+        clock: C,
+    ) -> Result<(Self, Vec<String>), AdapterError> {
+        Self::start_as(
+            config,
+            config.sasl_plain().cloned().map(SaslMethod::Plain),
+            clock,
+        )
     }
 
     /// [`start`](Self::start) for a connection that authenticates as something
@@ -709,11 +733,11 @@ impl<C: Clock> Registration<C> {
     /// `[irc.puppets]` deliberately cannot carry a password, so a puppet's
     /// authentication can only arrive this way.
     pub fn start_as(
-        config: &IrcConfig,
+        config: &impl ConnectConfig,
         method: Option<SaslMethod>,
         clock: C,
     ) -> Result<(Self, Vec<String>), AdapterError> {
-        let realname = config.nick.clone();
+        let realname = config.nick().to_string();
         Self::start_labelled(config, method, realname, clock)
     }
 
@@ -727,7 +751,7 @@ impl<C: Clock> Registration<C> {
     /// downstream bounds an outbound line; and an empty one falls back to
     /// the nick so the server never sees a `USER` with no realname.
     pub fn start_labelled(
-        config: &IrcConfig,
+        config: &impl ConnectConfig,
         method: Option<SaslMethod>,
         realname: String,
         clock: C,
@@ -739,7 +763,7 @@ impl<C: Clock> Registration<C> {
         // but its credential IS the TLS client certificate, so without TLS
         // there is nothing to present and the exchange could only fail at the
         // server, one connection at a time.
-        if !config.tls {
+        if !config.tls() {
             match &method {
                 Some(SaslMethod::Plain(_)) => return Err(AdapterError::SaslWithoutTls),
                 Some(SaslMethod::External { .. }) => return Err(AdapterError::ExternalWithoutTls),
@@ -754,14 +778,14 @@ impl<C: Clock> Registration<C> {
                 return Err(AdapterError::ExternalWithoutAccount);
             }
         }
-        // The nick is interpolated into NICK and USER below. `IrcConfig` is
+        // The nick is interpolated into NICK and USER below. A configuration is
         // public, so the loader's check cannot be assumed: re-run the shared
         // rule here, before a single line is framed.
-        validate_nick(&config.nick).map_err(AdapterError::InvalidNick)?;
+        validate_nick(config.nick()).map_err(AdapterError::InvalidNick)?;
         let reg = Registration {
-            nick: config.nick.clone(),
-            tls: config.tls,
-            server: config.server.clone(),
+            nick: config.nick().to_string(),
+            tls: config.tls(),
+            server: config.server().to_string(),
             sasl: method,
             phase: RegPhase::CapList,
             advertised: Vec::new(),

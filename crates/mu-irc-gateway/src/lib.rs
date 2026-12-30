@@ -80,10 +80,8 @@
 //!   loop, with reconnect backoff; `main.rs` is configuration, signals, and a
 //!   call to [`bridge::run`].
 
-pub mod adapter;
 pub mod bridge;
 pub mod config;
-pub mod framing;
 pub mod mapping;
 pub mod membership;
 pub mod outbound;
@@ -92,7 +90,13 @@ pub mod recent;
 pub mod routing;
 pub mod slots;
 pub mod topics;
-pub mod transport;
+
+// Moved to `mu-irc-core` (spec mu-051 §14) and re-exported under the old
+// module paths, so every `crate::framing::…`, `mu_irc_gateway::adapter::…` and
+// the like names the same items as before.
+pub use mu_irc_core::adapter;
+pub use mu_irc_core::framing;
+pub use mu_irc_core::transport;
 
 pub use adapter::{
     AdapterError, Clock, ConnectRequest, Diagnostic, FixedClock, IrcMessage, IsupportSettings,

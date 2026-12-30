@@ -44,7 +44,7 @@ workspace has no certificate-generation crate and the test does not justify
 adding one. They are valid for 10 years from generation; to replace them:
 
 ```sh
-sh crates/mu-irc-gateway/tests/fixtures/make-tls-fixtures.sh
+sh crates/mu-irc-core/tests/fixtures/make-tls-fixtures.sh
 ```
 
 The script writes all seven files in place, verifies the chain, and checks

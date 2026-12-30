@@ -1,0 +1,44 @@
+[package]
+name = "mu-irc-core"
+description = "IRC client plumbing shared by mu's IRC programs: line framing, registration, the TLS line transport."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+# mu-051 §14: the IRC plumbing that mu-irc-gateway built and the mu-051 IRC
+# client also needs. It knows nothing about the mesh, NATS, or mu sessions — a
+# dependency on mu-dialogue or mu-core here means something landed in the wrong
+# crate.
+[features]
+# The transport's scripted writers (`LineWriter::scripted`,
+# `scripted_with_stop`): a writer wired to a plain channel instead of a socket,
+# for a dependent crate's own tests. Test seams only, so they are behind a
+# feature a crate enables in its dev-dependencies and never in a build that
+# ships.
+test-util = []
+
+[dependencies]
+# The error enums the moved modules already derive.
+thiserror = { workspace = true }
+# The client credential's PEM reading and its cert/key pair check — the same
+# rustls the transport dials with.
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+# SASL response encoding in the adapter's registration state machine (base64 of
+# the `authzid \0 authcid \0 password` frame).
+base64 = { workspace = true }
+# The transport: one TCP connection, TLS by default, a line reader and a bounded
+# line writer. Deliberately NOT an IRC client crate — the adapter owns
+# registration, and every maintained client wants to own that handshake itself.
+tokio = { workspace = true }
+rustls-native-certs = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The transport's `start_paused` tests drive tokio's clock instead of waiting
+# their windows out. `test-util` is not part of the workspace `full` feature, so
+# the crate that uses it asks for it here.
+tokio = { workspace = true, features = ["test-util"] }

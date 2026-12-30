@@ -33,14 +33,14 @@ use std::future::Future;
 use anyhow::{anyhow, Result};
 use futures::{Stream, StreamExt};
 use mu_coding::serve::registry::{Registry, RegistryReader, SessionChange};
-use mu_irc_core::adapter::{IrcMessage, Registration, SystemClock, Transport};
+use mu_irc_core::adapter::{AdapterError, IrcMessage, Registration, SystemClock, Transport};
 use mu_irc_core::casemap::fold_nick;
 use mu_irc_core::framing::{frame_notice, frame_privmsg, FrameParams};
-use mu_irc_core::transport::{self, Connection, FromServer, LineWriter, SendError};
+use mu_irc_core::transport::{self, ConnectError, Connection, FromServer, LineWriter, SendError};
 use tracing::{error, info, warn};
 
 use crate::config::Settings;
-use crate::view::{list_lines, Tracker};
+use crate::view::{list_parts, Tracker};
 
 /// The most lines one `list` sends. The rest are counted on a last line: a
 /// phone cannot use more, and a server throttles a client that floods.
@@ -60,6 +60,28 @@ pub enum Unusable {
          of IRCv3 and on by default in Ergo) or point [irc] server at one that has it"
     )]
     NoAccountTag { server: String },
+    /// The server will not take the login this client was configured with.
+    /// The next attempt would present the same one.
+    #[error(
+        "the IRC server {server} did not accept this client's login: {fault}; check [irc] \
+         sasl_user and sasl_password_file against the account on the server, or remove them to \
+         connect without an account"
+    )]
+    Login { server: String, fault: String },
+    /// `[irc]` names a server that cannot be connected to as written.
+    #[error("[irc] cannot be connected with as configured: {fault}; correct [irc] server or its TLS settings")]
+    Address { fault: String },
+}
+
+/// A connect failure that is the configuration's, not the network's.
+fn permanent(e: &ConnectError) -> bool {
+    matches!(
+        e,
+        ConnectError::BadServer(_)
+            | ConnectError::BadServerName(_)
+            | ConnectError::NoTrustAnchors(_)
+            | ConnectError::TlsConfig(_)
+    )
 }
 
 /// Where the fleet registry is read from. [`RegistryReader`] in production; a
@@ -93,6 +115,8 @@ struct Live {
     monitor: bool,
     /// Strangers already told they are not answered.
     refused: HashSet<String>,
+    /// Why the connection ended, when no other connection would do better.
+    unusable: Option<Unusable>,
 }
 
 /// The connection is over, and why. Not an error: the caller reconnects.
@@ -166,6 +190,7 @@ where
         pending_whois: false,
         monitor: false,
         refused: HashSet::new(),
+        unusable: None,
     };
     for line in &first {
         if let Err(why) = send(&mut writer, line) {
@@ -196,7 +221,10 @@ where
                 )
                 .await;
                 if let Err(why) = handled {
-                    return Ok(why);
+                    return match live.unusable.take() {
+                        Some(unusable) => Err(unusable.into()),
+                        None => Ok(why),
+                    };
                 }
                 // Without account-tag nobody can be answered, whether the
                 // server never granted it or withdrew it (CAP DEL) later.
@@ -268,8 +296,21 @@ async fn on_message<S: Source>(
                 info!("{diagnostic}");
             }
         }
-        // The server ended this attempt (a refused nick, rejected SASL). The
-        // next connection tries again; the log says why each time.
+        // The server would not take the login. The next attempt would send
+        // the same credentials, so this is not retried.
+        Err(
+            e @ (AdapterError::SaslUnsupported
+            | AdapterError::SaslRejected
+            | AdapterError::SaslFailed),
+        ) if !was_ready => {
+            live.unusable = Some(Unusable::Login {
+                server: settings.server.clone(),
+                fault: e.to_string(),
+            });
+            return Err(format!("registration failed: {e}"));
+        }
+        // The server ended this attempt (a nick in use, say). The next
+        // connection tries again; the log says why each time.
         Err(e) if !was_ready => return Err(format!("registration failed: {e}")),
         Err(e) => warn!("the adapter reported a fault on a live connection: {e}"),
     }
@@ -500,8 +541,8 @@ async fn on_query<S: Source>(
 }
 
 async fn listing<S: Source>(source: &S, all: bool, now_ms: u64) -> Vec<String> {
-    let mut lines = match source.snapshot().await {
-        Ok(reg) => list_lines(&reg, all, now_ms),
+    let (mut lines, notes) = match source.snapshot().await {
+        Ok(reg) => list_parts(&reg, all, now_ms),
         Err(e) => {
             error!("the registry could not be read for `list`: {e}");
             return vec![format!("I could not read the registry: {e}")
@@ -513,8 +554,10 @@ async fn listing<S: Source>(source: &S, all: bool, now_ms: u64) -> Vec<String> {
     if lines.len() > MAX_LIST_LINES {
         let more = lines.len() - MAX_LIST_LINES;
         lines.truncate(MAX_LIST_LINES);
-        lines.push(format!("({more} more lines not shown)"));
+        lines.push(format!("({more} more sessions not shown)"));
     }
+    // What the list leaves out is said whatever its length.
+    lines.extend(notes);
     lines
 }
 
@@ -555,6 +598,12 @@ where
                     "the IRC connection to {} ended ({why}); reconnecting in {pause}s",
                     settings.server
                 );
+            }
+            Err(e) if permanent(&e) => {
+                return Err(Unusable::Address {
+                    fault: e.to_string(),
+                }
+                .into())
             }
             Err(e) => error!(
                 "cannot connect to IRC server {}: {e}; retrying in {pause}s",
@@ -979,6 +1028,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_the_server_will_not_take_is_not_retried() {
+        let dir = std::env::temp_dir().join(format!("mu-irc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pass = dir.join("pass");
+        std::fs::write(&pass, "not-a-real-password\n").unwrap();
+        let v: toml::Value = format!(
+            "server = \"irc.test:6697\"\nnick = \"mu\"\noperator = \"tc\"\n\
+             sasl_user = \"mu\"\nsasl_password_file = {:?}\n",
+            pass.to_str().unwrap()
+        )
+        .parse()
+        .unwrap();
+        let settings = Settings::from_section(Some(&v)).unwrap();
+        let source = Fixed::of(vec![]);
+        let (conn, mut server) = connection();
+        let mut changes = unbounded();
+        let mut tracker = Tracker::default();
+        let client = serve_connection(
+            conn,
+            &settings,
+            &source,
+            &mut changes.1,
+            &mut tracker,
+            &|| 0,
+        );
+        let (ended, ()) = tokio::join!(client, async {
+            assert!(server.next().await.starts_with("CAP LS"));
+            // SASL is configured and this server has none.
+            server.send(":srv CAP * LS :account-tag message-tags").await;
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = ended.expect_err("the same login would be refused again");
+        assert!(
+            matches!(e.downcast_ref::<Unusable>(), Some(Unusable::Login { .. })),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("sasl_password_file"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_server_address_that_cannot_be_used_ends_the_client() {
+        let mut settings = settings();
+        settings.server = "irc.test:notaport".to_string();
+        let source = Fixed::of(vec![]);
+        let mut changes = unbounded::<Result<SessionChange>>();
+        let e = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&settings, &source, &mut changes.1),
+        )
+        .await
+        .expect("no retry loop")
+        .expect_err("not a connection to wait for");
+        assert!(
+            matches!(e.downcast_ref::<Unusable>(), Some(Unusable::Address { .. })),
+            "{e:?}"
+        );
+        // A refused or timed-out connection is the network's, and is retried.
+        assert!(!permanent(&ConnectError::Timeout(
+            "h:1".into(),
+            Duration::from_secs(1)
+        )));
+    }
+
+    #[tokio::test]
     async fn a_refused_monitor_entry_sends_nothing_unprompted() {
         let source = Fixed::of(vec![]);
         with_client(&source, &mut unbounded(), async |s, changes| {
@@ -1030,9 +1143,12 @@ mod tests {
         })
         .await;
 
-        let many: Vec<SessionEntry> = (0..MAX_LIST_LINES + 3)
+        let mut many: Vec<SessionEntry> = (0..MAX_LIST_LINES + 3)
             .map(|i| entry(&format!("s{i}"), "idle"))
             .collect();
+        let mut one_shot = entry("ask", "asking");
+        one_shot.client = Some("mu ask".to_string());
+        many.push(one_shot);
         with_client(&Fixed::of(many), &mut unbounded(), async |s, _| {
             s.register(CAPS, ISUPPORT).await;
             s.send(&format!("{FROM_TC} :list")).await;
@@ -1040,7 +1156,9 @@ mod tests {
             for _ in 0..MAX_LIST_LINES {
                 assert!(s.next().await.starts_with("PRIVMSG tc :idle "));
             }
-            assert_eq!(s.next().await, "PRIVMSG tc :(3 more lines not shown)");
+            assert_eq!(s.next().await, "PRIVMSG tc :(3 more sessions not shown)");
+            // What the list leaves out is still said after the cut.
+            assert!(s.next().await.starts_with("PRIVMSG tc :(1 one-shot "));
             s.quiet("cut").await;
         })
         .await;

@@ -120,12 +120,22 @@ pub fn session_line(l: &Listed<'_>, now_ms: u64) -> String {
 /// are none; entries that would not parse and hidden one-shots are counted
 /// rather than dropped.
 pub fn list_lines(reg: &Registry, all: bool, now_ms: u64) -> Vec<String> {
+    let (mut lines, notes) = list_parts(reg, all, now_ms);
+    lines.extend(notes);
+    lines
+}
+
+/// [`list_lines`] in two parts, for a caller that cuts a long list: the
+/// session lines (or the line saying there are none), and the notes about
+/// what the list leaves out, which must survive the cut.
+pub fn list_parts(reg: &Registry, all: bool, now_ms: u64) -> (Vec<String>, Vec<String>) {
     let view = live_view(reg, all);
-    let mut lines: Vec<String> = Vec::new();
+    let mut sessions: Vec<String> = Vec::new();
     if view.listed.is_empty() {
-        lines.push("no live sessions".to_string());
+        sessions.push("no live sessions".to_string());
     }
-    lines.extend(view.listed.iter().map(|l| session_line(l, now_ms)));
+    sessions.extend(view.listed.iter().map(|l| session_line(l, now_ms)));
+    let mut lines: Vec<String> = Vec::new();
     if view.hidden_one_shots > 0 {
         lines.push(format!(
             "({} one-shot `mu ask` sessions hidden; `list all` shows them)",
@@ -138,7 +148,7 @@ pub fn list_lines(reg: &Registry, all: bool, now_ms: u64) -> Vec<String> {
             reg.unreadable.len()
         ));
     }
-    lines
+    (sessions, lines)
 }
 
 /// Follows `mu_sessions` and says which changes are worth a line to the
@@ -247,33 +257,40 @@ impl Tracker {
                 if self.followed(gone) {
                     lines.push(format!("ended: {} | {key}", gone.label));
                 }
-                self.seen.remove(key);
-                // Its workers are listed from here on. One that is waiting
-                // or failed is said now; nothing later would say it.
-                let mut orphans: Vec<(&String, &Seen)> = self
-                    .seen
-                    .iter()
-                    .filter(|(_, w)| w.parent.as_ref() == Some(key) && self.followed(w))
-                    .filter(|(_, w)| matches!(w.class, Class::Waiting | Class::Errored))
-                    .collect();
-                orphans.sort_by_key(|(k, _)| k.as_str());
-                lines.extend(orphans.into_iter().map(|(k, w)| {
-                    format!(
-                        "{} {} | its parent ended | {k}",
-                        class_word(w.class),
-                        w.label
-                    )
-                }));
+                lines.extend(self.forget(key, "its parent ended"));
                 lines
             }
+            // An entry that stops parsing is not in a registry read any
+            // more, so `list` no longer folds its workers into it; the
+            // tracker must not either.
             SessionChange::Unreadable(key, e) => {
+                let mut lines = Vec::new();
                 if self.unreadable.insert(key.clone()) {
-                    vec![one_line(&format!("(unreadable registry entry {key}: {e})"))]
-                } else {
-                    Vec::new()
+                    lines.push(one_line(&format!("(unreadable registry entry {key}: {e})")));
                 }
+                lines.extend(self.forget(key, "its parent cannot be read"));
+                lines
             }
         }
+    }
+
+    /// Stop counting `key` as live. Its workers are listed from here on; one
+    /// that is waiting or failed is said now, since nothing later would.
+    fn forget(&mut self, key: &String, why: &str) -> Vec<String> {
+        if self.seen.remove(key).is_none() {
+            return Vec::new();
+        }
+        let mut orphans: Vec<(&String, &Seen)> = self
+            .seen
+            .iter()
+            .filter(|(_, w)| w.parent.as_ref() == Some(key) && self.followed(w))
+            .filter(|(_, w)| matches!(w.class, Class::Waiting | Class::Errored))
+            .collect();
+        orphans.sort_by_key(|(k, _)| k.as_str());
+        orphans
+            .into_iter()
+            .map(|(k, w)| format!("{} {} | {why} | {k}", class_word(w.class), w.label))
+            .collect()
     }
 }
 
@@ -539,6 +556,40 @@ mod tests {
         );
         assert!(say(&mut t, put(worker("awaiting_input_required"))).is_empty());
         assert!(say(&mut t, SessionChange::Gone("d1.w".into())).is_empty());
+    }
+
+    #[test]
+    fn a_parent_that_stops_parsing_no_longer_hides_its_workers() {
+        let worker =
+            |status: &str| entry("w", status, serde_json::json!({"parent_session_id": "p"}));
+        let mut t = Tracker::seeded(&Registry {
+            daemons: vec![],
+            sessions: vec![entry("p", "idle", serde_json::json!({})), worker("errored")],
+            unreadable: vec![],
+        });
+        let bad = SessionChange::Unreadable("d1.p".into(), "bad".into());
+        assert_eq!(
+            t.on_change(&bad, 0),
+            [
+                "(unreadable registry entry d1.p: bad)",
+                "error ?: (no prompt yet) | its parent cannot be read | d1.w"
+            ]
+        );
+        assert!(t.on_change(&bad, 0).is_empty(), "said once");
+        // The worker is followed now, as `list` shows it.
+        assert!(t.on_change(&put(worker("idle")), 0).is_empty());
+        assert_eq!(
+            t.on_change(&put(worker("awaiting_input_required")), 0)
+                .len(),
+            1
+        );
+        // The parent reads again: it is new, and the worker folds back.
+        assert_eq!(
+            t.on_change(&put(entry("p", "idle", serde_json::json!({}))), 0)
+                .len(),
+            1
+        );
+        assert!(t.on_change(&put(worker("errored")), 0).is_empty());
     }
 
     #[test]

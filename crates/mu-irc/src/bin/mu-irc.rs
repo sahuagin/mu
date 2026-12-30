@@ -23,8 +23,9 @@ query: `list` gives one line per live mu session, read from the fleet registry o
 ends. Settings are the [irc] section of mu's config; the NATS address is [mesh] nats_url."
 )]
 struct Cli {
-    /// Read this one config file instead of mu's layered config
-    /// (/etc/mu/config.toml, then ~/.config/mu/config.toml).
+    /// Read this one config file. Without it: the file $MU_CONFIG names,
+    /// else mu's layered config (/etc/mu/config.toml, then
+    /// ~/.config/mu/config.toml).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The NATS server holding the registry, overriding [mesh] nats_url.
@@ -37,9 +38,12 @@ struct Cli {
 
 /// What this run is configured with, or the lines that say why it cannot run.
 fn load(cli: &Cli) -> Result<(Settings, String, Duration), Vec<String>> {
-    let paths = match &cli.config {
-        Some(p) => vec![p.clone()],
-        None => Config::default_paths(),
+    // `$MU_CONFIG` names the one file to read for every mu program that
+    // takes it (the gateway, mu-dialogue); only --config comes before it.
+    let paths = match (&cli.config, std::env::var_os("MU_CONFIG")) {
+        (Some(p), _) => vec![p.clone()],
+        (None, Some(p)) if !p.is_empty() => vec![PathBuf::from(p)],
+        (None, _) => Config::default_paths(),
     };
     // A layer the general loader would drop (and run on defaults) is a
     // refusal here: the address this client was given would be lost with it.

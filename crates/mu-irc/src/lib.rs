@@ -12,3 +12,4 @@
 //! are the operator's only (spec §13, ruling 5).
 
 pub mod config;
+pub mod view;

@@ -120,12 +120,22 @@ pub fn session_line(l: &Listed<'_>, now_ms: u64) -> String {
 /// are none; entries that would not parse and hidden one-shots are counted
 /// rather than dropped.
 pub fn list_lines(reg: &Registry, all: bool, now_ms: u64) -> Vec<String> {
+    let (mut lines, notes) = list_parts(reg, all, now_ms);
+    lines.extend(notes);
+    lines
+}
+
+/// [`list_lines`] in two parts, for a caller that cuts a long list: the
+/// session lines (or the line saying there are none), and the notes about
+/// what the list leaves out, which must survive the cut.
+pub fn list_parts(reg: &Registry, all: bool, now_ms: u64) -> (Vec<String>, Vec<String>) {
     let view = live_view(reg, all);
-    let mut lines: Vec<String> = Vec::new();
+    let mut sessions: Vec<String> = Vec::new();
     if view.listed.is_empty() {
-        lines.push("no live sessions".to_string());
+        sessions.push("no live sessions".to_string());
     }
-    lines.extend(view.listed.iter().map(|l| session_line(l, now_ms)));
+    sessions.extend(view.listed.iter().map(|l| session_line(l, now_ms)));
+    let mut lines: Vec<String> = Vec::new();
     if view.hidden_one_shots > 0 {
         lines.push(format!(
             "({} one-shot `mu ask` sessions hidden; `list all` shows them)",
@@ -138,7 +148,7 @@ pub fn list_lines(reg: &Registry, all: bool, now_ms: u64) -> Vec<String> {
             reg.unreadable.len()
         ));
     }
-    lines
+    (sessions, lines)
 }
 
 /// Follows `mu_sessions` and says which changes are worth a line to the

@@ -11,5 +11,6 @@
 //! Session lines carry working directories and the start of prompts, which
 //! are the operator's only (spec §13, ruling 5).
 
+pub mod client;
 pub mod config;
 pub mod view;

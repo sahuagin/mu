@@ -43,6 +43,7 @@ Twelve crates (`Cargo.toml` `[workspace]`):
 | `t4c` | tools4claude — capability/tool discovery |
 | `mu-dialogue` | inter-agent dialogue MCP service used by mu/cc workers |
 | `mu-irc-core` | IRC client plumbing shared by mu's IRC programs: framing, registration adapter, TLS line transport (spec mu-051 §14); knows nothing of the mesh or sessions |
+| `mu-irc` | the operator's IRC client for sessions (spec mu-051 §13): today a status view of live sessions from the fleet registry, answered by account; reads `[irc]` in mu's config; built on `mu-irc-core` |
 | `mu-irc-gateway` | the mesh-DM bridge to IRC (puppet nicks); frozen as agent messaging by mu-051 §14, built on `mu-irc-core` |
 
 The `mu` CLI subcommands: `serve` (daemon), `ask` (one-shot), `resume`, `recover`,

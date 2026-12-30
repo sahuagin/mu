@@ -1,0 +1,21 @@
+[package]
+name = "mu-irc"
+description = "The operator's IRC client for mu sessions (spec mu-051 §13): a status view of live sessions, read from the fleet registry on NATS."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "mu_irc"
+path = "src/lib.rs"
+
+[dependencies]
+# Registration, the TLS line transport and framing. This client is the second
+# program built on it; mu-irc-gateway (the mesh-DM bridge) is the first.
+mu-irc-core = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }

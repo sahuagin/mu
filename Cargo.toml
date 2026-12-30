@@ -16,6 +16,7 @@ members = [
     "crates/mu-dialogue",
     "crates/mu-peer",
     "crates/mu-irc-core",
+    "crates/mu-irc",
     "crates/mu-irc-gateway",
 ]
 

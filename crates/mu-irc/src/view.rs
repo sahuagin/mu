@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mu_coding::serve::registry::{
-    entry_key, is_one_shot, live_view, Listed, Registry, SessionChange, SessionEntry,
+    entry_key, is_one_shot, live_view, parent_key, Listed, Registry, SessionChange, SessionEntry,
 };
 use mu_core::protocol::SessionStatusSummary as Status;
 
@@ -146,50 +146,77 @@ pub fn list_lines(reg: &Registry, all: bool, now_ms: u64) -> Vec<String> {
 /// and one ending. Every heartbeat rewrites every key, and a session goes
 /// working and idle each turn; neither is reported.
 ///
-/// Workers and one-shot `mu ask` sessions are not followed, as they are not
-/// listed.
+/// The sessions followed are the ones `list` shows, by `live_view`'s rule: a
+/// one-shot `mu ask` session is not followed, and neither is a worker while
+/// its parent is live. A worker whose parent is gone is listed, so it is
+/// followed from then on.
 #[derive(Debug, Default)]
 pub struct Tracker {
-    /// Followed sessions by registry key: their class, and the label to name
-    /// them by when they end (the entry is gone by then).
-    known: HashMap<String, (Class, String)>,
+    /// Every readable session by registry key, followed or not: whether a
+    /// worker is followed depends on whether its parent is among them.
+    seen: HashMap<String, Seen>,
     /// Keys already reported unreadable, so a bad entry is one line and not
     /// one per heartbeat.
     unreadable: HashSet<String>,
 }
 
-fn followed(s: &SessionEntry) -> bool {
-    s.info.parent_session_id.is_none() && !is_one_shot(s)
+#[derive(Debug)]
+struct Seen {
+    class: Class,
+    /// What to call the session once its entry is gone.
+    label: String,
+    /// The parent's registry key, for a worker.
+    parent: Option<String>,
+    one_shot: bool,
+}
+
+impl Seen {
+    fn of(s: &SessionEntry) -> Self {
+        Self {
+            class: class(s.info.status),
+            label: label(s, None),
+            parent: parent_key(s),
+            one_shot: is_one_shot(s),
+        }
+    }
 }
 
 impl Tracker {
     /// Start from what is live now. Nothing here is news.
     pub fn seeded(reg: &Registry) -> Self {
-        let known = reg
-            .sessions
-            .iter()
-            .filter(|s| followed(s))
-            .map(|s| (entry_key(s), (class(s.info.status), label(s, None))))
-            .collect();
         Self {
-            known,
+            seen: reg
+                .sessions
+                .iter()
+                .map(|s| (entry_key(s), Seen::of(s)))
+                .collect(),
             unreadable: HashSet::new(),
         }
     }
 
-    /// Apply one change. `Some(line)` when the operator should hear of it.
-    pub fn on_change(&mut self, change: &SessionChange, now_ms: u64) -> Option<String> {
+    /// Whether `list` shows this session on a line of its own. This is
+    /// `live_view`'s rule: a worker folds into a live parent first, and only
+    /// then is a one-shot hidden.
+    fn followed(&self, s: &Seen) -> bool {
+        let folded = s.parent.as_ref().is_some_and(|p| self.seen.contains_key(p));
+        !folded && !s.one_shot
+    }
+
+    /// Apply one change. Each line returned is one the operator should hear.
+    pub fn on_change(&mut self, change: &SessionChange, now_ms: u64) -> Vec<String> {
         match change {
             SessionChange::Put(key, s) => {
                 self.unreadable.remove(key);
-                if !followed(s) {
-                    return None;
+                let now = Seen::of(s);
+                // `Some(class)` when it was already followed; `existed` also
+                // covers a session that was there but folded or hidden.
+                let before = self.seen.get(key).map(|b| (self.followed(b), b.class));
+                let follow = self.followed(&now);
+                let class_now = now.class;
+                self.seen.insert(key.clone(), now);
+                if !follow {
+                    return Vec::new();
                 }
-                let now = class(s.info.status);
-                let before = self
-                    .known
-                    .insert(key.clone(), (now, label(s, None)))
-                    .map(|(c, _)| c);
                 let line = || {
                     session_line(
                         &Listed {
@@ -200,26 +227,52 @@ impl Tracker {
                         now_ms,
                     )
                 };
+                let acts = matches!(class_now, Class::Waiting | Class::Errored);
                 match before {
-                    None => Some(format!("new: {}", line())),
-                    Some(b) if b != now && matches!(now, Class::Waiting | Class::Errored) => {
-                        Some(line())
-                    }
-                    Some(_) => None,
+                    None => vec![format!("new: {}", line())],
+                    Some((true, b)) if b != class_now && acts => vec![line()],
+                    // Listed only now (its parent went between two writes).
+                    Some((false, _)) if acts => vec![line()],
+                    Some(_) => Vec::new(),
                 }
             }
             // A delete's marker ages out later as a second `Gone` for the
-            // same key; by then the key is no longer known.
+            // same key; by then the key is no longer seen.
             SessionChange::Gone(key) => {
                 self.unreadable.remove(key);
-                self.known
-                    .remove(key)
-                    .map(|(_, label)| format!("ended: {label} | {key}"))
+                let Some(gone) = self.seen.get(key) else {
+                    return Vec::new();
+                };
+                let mut lines = Vec::new();
+                if self.followed(gone) {
+                    lines.push(format!("ended: {} | {key}", gone.label));
+                }
+                self.seen.remove(key);
+                // Its workers are listed from here on. One that is waiting
+                // or failed is said now; nothing later would say it.
+                let mut orphans: Vec<(&String, &Seen)> = self
+                    .seen
+                    .iter()
+                    .filter(|(_, w)| w.parent.as_ref() == Some(key) && self.followed(w))
+                    .filter(|(_, w)| matches!(w.class, Class::Waiting | Class::Errored))
+                    .collect();
+                orphans.sort_by_key(|(k, _)| k.as_str());
+                lines.extend(orphans.into_iter().map(|(k, w)| {
+                    format!(
+                        "{} {} | its parent ended | {k}",
+                        class_word(w.class),
+                        w.label
+                    )
+                }));
+                lines
             }
-            SessionChange::Unreadable(key, e) => self
-                .unreadable
-                .insert(key.clone())
-                .then(|| one_line(&format!("(unreadable registry entry {key}: {e})"))),
+            SessionChange::Unreadable(key, e) => {
+                if self.unreadable.insert(key.clone()) {
+                    vec![one_line(&format!("(unreadable registry entry {key}: {e})"))]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 }
@@ -243,6 +296,12 @@ mod tests {
 
     fn put(e: SessionEntry) -> SessionChange {
         SessionChange::Put(entry_key(&e), Box::new(e))
+    }
+
+    /// The single line a change produced, if any.
+    fn one(mut lines: Vec<String>) -> Option<String> {
+        assert!(lines.len() <= 1, "more than one line: {lines:?}");
+        lines.pop()
     }
 
     #[test]
@@ -337,7 +396,7 @@ mod tests {
             unreadable: vec![],
         };
         let mut t = Tracker::seeded(&reg);
-        let say = |t: &mut Tracker, c: SessionChange| t.on_change(&c, 1_000);
+        let say = |t: &mut Tracker, c: SessionChange| one(t.on_change(&c, 1_000));
 
         // What was live at the start is not news, and neither is a heartbeat.
         assert_eq!(
@@ -399,7 +458,7 @@ mod tests {
         );
 
         // Ending names the session by what it was, once; the marker's later
-        // purge, and sessions never followed, say nothing.
+        // purge says nothing.
         let fresh = put(entry(
             "fresh",
             "idle",
@@ -411,20 +470,90 @@ mod tests {
             Some("ended: mu: tidy | d1.fresh")
         );
         assert_eq!(say(&mut t, SessionChange::Gone("d1.fresh".into())), None);
-        assert_eq!(say(&mut t, SessionChange::Gone("d1.w".into())), None);
+        assert_eq!(say(&mut t, SessionChange::Gone("d1.a".into())), None);
+    }
+
+    #[test]
+    fn a_worker_is_followed_exactly_when_list_shows_it() {
+        let worker = |status: &str| {
+            entry(
+                "w",
+                status,
+                serde_json::json!({"parent_session_id": "p", "cwd": "/w/mu"}),
+            )
+        };
+        let listed = |sessions: Vec<SessionEntry>| {
+            let reg = Registry {
+                daemons: vec![],
+                sessions,
+                unreadable: vec![],
+            };
+            list_lines(&reg, false, 1_000).join("\n")
+        };
+        let say = |t: &mut Tracker, c: SessionChange| t.on_change(&c, 1_000);
+
+        // Parent live: the list folds the worker, and the tracker is silent.
+        let both = vec![entry("p", "idle", serde_json::json!({})), worker("idle")];
+        assert!(!listed(both.clone()).contains("d1.w"));
+        let mut t = Tracker::seeded(&Registry {
+            daemons: vec![],
+            sessions: both,
+            unreadable: vec![],
+        });
+        assert!(say(&mut t, put(worker("awaiting_input_required"))).is_empty());
+
+        // The parent ends while the worker waits: both are said, because
+        // the list shows the worker from here on.
+        assert!(listed(vec![worker("awaiting_input_required")]).contains("d1.w"));
+        assert_eq!(
+            say(&mut t, SessionChange::Gone("d1.p".into())),
+            [
+                "ended: ?: (no prompt yet) | d1.p",
+                "WAITING mu: (no prompt yet) | its parent ended | d1.w"
+            ]
+        );
+        // From then on it is followed like any other session.
+        assert!(say(&mut t, put(worker("idle"))).is_empty());
+        let lines = say(&mut t, put(worker("errored")));
+        assert!(
+            lines.len() == 1 && lines[0].starts_with("error "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            say(&mut t, SessionChange::Gone("d1.w".into())),
+            ["ended: mu: (no prompt yet) | d1.w"]
+        );
+
+        // A worker that appears with no live parent is new, as in the list;
+        // when its parent turns up it folds, and its end is then not news.
+        let mut t = Tracker::default();
+        let lines = say(&mut t, put(worker("asking")));
+        assert!(
+            lines.len() == 1 && lines[0].starts_with("new: working "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            say(&mut t, put(entry("p", "idle", serde_json::json!({})))).len(),
+            1,
+            "the parent is new"
+        );
+        assert!(say(&mut t, put(worker("awaiting_input_required"))).is_empty());
+        assert!(say(&mut t, SessionChange::Gone("d1.w".into())).is_empty());
     }
 
     #[test]
     fn an_unreadable_entry_is_reported_once_until_it_reads_again() {
         let mut t = Tracker::default();
         let bad = || SessionChange::Unreadable("d1.x".into(), "missing field\n`model`".into());
-        let line = t.on_change(&bad(), 0).expect("reported");
+        let line = one(t.on_change(&bad(), 0)).expect("reported");
         assert!(line.contains("d1.x") && !line.contains('\n'), "{line}");
-        assert_eq!(t.on_change(&bad(), 0), None);
+        assert!(t.on_change(&bad(), 0).is_empty());
         // It parses again (announced as new), then breaks again: news again.
-        assert!(t
-            .on_change(&put(entry("x", "idle", serde_json::json!({}))), 0)
-            .is_some());
-        assert!(t.on_change(&bad(), 0).is_some());
+        assert_eq!(
+            t.on_change(&put(entry("x", "idle", serde_json::json!({}))), 0)
+                .len(),
+            1
+        );
+        assert_eq!(t.on_change(&bad(), 0).len(), 1);
     }
 }
